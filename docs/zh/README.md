@@ -1,118 +1,74 @@
-# Grok GUI（中文）
-
-**非官方**桌面客户端：基于官方 [Grok Build CLI](https://github.com/xai-org/grok-build) 的 `grok agent stdio`（ACP）。
-
-> 由 [MingChous-jpg](https://github.com/MingChous-jpg) 维护，使用 [MIT 许可证](../../LICENSE)。
->
-> 与 xAI 无隶属关系。「Grok」为 xAI 商标。
-
-英文主文档：[README.md](../../README.md)
-
-| | |
-|--|--|
-| 仓库 | [MingChous-jpg/Grok-GUI](https://github.com/MingChous-jpg/Grok-GUI)（**已公开**） |
-| **下载安装包** | **[Releases](https://github.com/MingChous-jpg/Grok-GUI/releases)** |
-| 发版说明 | [docs/RELEASE.md](../RELEASE.md) |
-| 配置项 | [docs/CONFIGURATION.md](../CONFIGURATION.md) |
-| 勿上传内容 | [docs/REPO_HYGIENE.md](../REPO_HYGIENE.md) |
-| 界面语言 | 默认跟随操作系统，也可在设置中选择 English / 中文 |
-| **产品官网** | https://mingchous-jpg.github.io/Grok-GUI/ （本仓库 `preview/`） |
-
-## 界面截图
-
 <p align="center">
-  <img src="../screenshots/home-zh.png" alt="Grok GUI 中文界面" width="900" />
+  <img src="../../assets/icon.png" alt="" width="72" height="72">
 </p>
 
-<p align="center">
-  <em>中文 · 日间模式 · 空会话与快捷入口</em>
-</p>
+# Grok GUI
 
-<p align="center">
-  <img src="../screenshots/home-en.png" alt="Grok GUI English UI" width="900" />
-</p>
+Grok Build 的非官方桌面客户端。打开项目即可与编程 Agent 对话，在同一个窗口里查看执行计划和工具调用。
 
-<p align="center">
-  <em>English · light mode · empty chat</em>
-</p>
+[English](../../README.md) · **简体中文**
 
-截图目录：[`docs/screenshots/`](../screenshots/)
+**[下载安装](https://github.com/MingChous-jpg/Grok-GUI/releases/latest)** · [项目官网](https://mingchous-jpg.github.io/Grok-GUI/) · [问题反馈](https://github.com/MingChous-jpg/Grok-GUI/issues)
 
-## 下载客户端（重要）
+## 下载
 
-1. 打开 **[Releases](https://github.com/MingChous-jpg/Grok-GUI/releases)**
-2. 选择版本  
-3. **Windows 推荐：** 下载  
-   **`GrokDesktop-Setup-<版本>-windows-x64.exe`**  
-   → **双击即可安装**（不需要压缩包、不用解压）  
-4. **便携版（可选）：** `GrokDesktop-<版本>-windows-x64.exe` 单文件直接运行  
-5. **macOS：** `GrokDesktop-<版本>-macos-*` 单文件  
-6. 启动客户端后会自动检测 Grok CLI 与登录状态；缺失时通过首次使用引导安装和登录。
+在最新版发布页选择对应的文件。每个下载文件都附有 `.sha256` 校验文件。[最新版下载](https://github.com/MingChous-jpg/Grok-GUI/releases/latest)
 
-```powershell
-# Windows
-irm https://x.ai/cli/install.ps1 | iex
-grok login
-```
+| 平台 | 下载文件 | 如何启动 |
+| --- | --- | --- |
+| Windows x64 · 安装版 | `GrokDesktop-Setup-*-windows-x64.exe` | 运行安装程序，确认 Windows 管理员权限提示，安装后从开始菜单打开 **Grok GUI**。 |
+| Windows x64 · 便携版 | `GrokDesktop-*-windows-x64.exe` | 双击下载的可执行文件即可运行。 |
+| macOS · Apple Silicon | `GrokDesktop-*-macos-aarch64` | 用 `chmod +x` 给下载的文件添加执行权限，再从终端运行。 |
 
-```bash
-# macOS
-curl -fsSL https://x.ai/cli/install.sh | bash
-grok login
-```
+如果你已安装早期的 Grok Desktop，请从此发布页手动安装一次 Grok GUI。升级后，客户端会从本仓库检查后续更新。
 
-## 如何打指定版本包（维护者）
+## 连接 CLI 并开始对话
 
-```bash
-# 先提交 Cargo.toml 和 Cargo.lock 中的相同版本，再推送标签
-git tag v0.2.3
-git push origin v0.2.3
-```
+1. **准备 Grok Build CLI。** 已有 `grok` 可以直接使用。首次安装时，可勾选 Windows 安装器里的 **Install Grok CLI**，或按官方指引安装。[Grok Build CLI 安装指引](https://github.com/xai-org/grok-build#installing-the-released-binary)
+2. **登录。** 在终端运行 `grok login` 并完成登录。如使用 API 密钥，请在启动 Grok GUI 的环境中设置 `XAI_API_KEY`。
+3. **选择项目并发送消息。** 打开 Grok GUI，在输入区选择项目目录和模型，然后发送第一条消息。
 
-也可在 GitHub Actions 中运行 Release，填写同一版本号。
+如果应用找不到 `grok`，在**设置 → Agent** 中指定可执行文件路径，再点**保存并重连**。平时可通过顶栏状态按钮进入**连接 / 重连**。连接失败时，按 `Ctrl+L` 打开**运行日志**查看错误详情。
 
-详见 [RELEASE.md](../RELEASE.md)。
+## 主要功能
 
-## 功能
+- **管理多个项目。** 会话按项目目录分组，可导入已有 CLI 会话，也可从顶栏搜索会话、项目和常用操作。
+- **跟进 Agent 的工作。** 查看流式回复、Markdown 表格和代码块，展开执行计划、思考过程与工具调用。在输入区切换模型、推理强度和权限模式。
+- **使用图片。** 对话支持添加或拖入图片。Grok Imagine 通过 xAI Images API 生成图片，可单独输入 API 密钥，也可使用启动时提供的 `XAI_API_KEY`。
+- **调整工作区。** 项目侧栏可拖动调整宽度，界面支持简体中文和英文、浅色和深色主题，也可以跟随系统外观。浅色主题可开启水波光影，深色主题可开启月光柔晕。环境光可关闭，开启「减少动态效果」后会定格。
+- **查看本地 Agent 状态。** 从顶栏重连或断开，按级别筛选和复制运行日志，或打开内置帮助查看连接指南和快捷键。
 
-- Agent 连接、流式对话、思考/工具/计划  
-- 会话索引（与 CLI 隔离，可导入 CLI 会话）  
-- 模型 / 工作目录 / 权限 / 图片附件  
-- Grok Imagine 图片生成（直接调用官方 xAI Images API）
-- 首次启动自动检测 CLI 安装与登录状态
-- 设置映射 `~/.grok/config.toml`  
-- 跟随系统语言 / 中英文手动切换
+## 常用快捷键
 
-## 图片生成
-
-Grok Build CLI 当前没有图片生成子命令，因此客户端直接调用官方 xAI Images API：
-
-- 接口：`POST https://api.x.ai/v1/images/generations`
-- 模型：`grok-imagine-image-quality`
-- API 密钥：[xAI Console](https://console.x.ai) 获取
-- xAI API 计费与 Grok / Grok Build 订阅分开
-- 输入客户端的 API 密钥只保留在本次运行内存，不写入配置或日志
-
-生成结果会立即下载到本地附件目录，并自动加入当前输入区。
+| 操作 | 快捷键 |
+| --- | --- |
+| 搜索会话、项目和操作 | `Ctrl+K` 或 `Ctrl+F` |
+| 在搜索结果间移动并打开所选项 | `↑` / `↓`，再按 `Enter` |
+| 新建对话 | `Ctrl+N` |
+| 展开或收起项目侧栏 | `Ctrl+B` |
+| 打开运行日志 | `Ctrl+L` |
+| 打开设置 | `Ctrl+,` |
+| 打开帮助 | `Ctrl+/` 或 `F1` |
+| 放大、缩小或重置界面字号 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` |
+| 关闭浮层、停止回复或返回对话 | `Esc` |
+| 发送消息 | `Enter` 或 `Ctrl+Enter`，以设置为准 |
 
 ## 从源码构建
 
-```bash
+安装 Git 和稳定版 Rust 工具链后执行以下命令。
+
+```sh
 git clone https://github.com/MingChous-jpg/Grok-GUI.git
 cd Grok-GUI
-cargo run --bin GrokDesktop
-cargo test --test core_logic
+cargo run --locked --bin GrokDesktop
+cargo test --locked
+cargo build --locked --release --bin GrokDesktop
 ```
 
-Windows 打包：`.\packaging\build-setup.ps1`
+构建产物位于 `target/release/GrokDesktop`，Windows 下文件名为 `GrokDesktop.exe`。在 Windows 上配置好 Inno Setup 6 后，运行 `.\packaging\build-setup.ps1` 即可生成安装包。[发版指南](../RELEASE.md)
 
-## 配置与隐私
-
-- 桌面配置：`%APPDATA%\GrokApp\config.json`（不进 Git）  
-- 登录态：`~/.grok/auth.json`（不进 Git）  
-- 默认模型等产品常量见 [CONFIGURATION.md](../CONFIGURATION.md)  
-- **禁止上传**：`target/`、`dist/`、`vendor/`、密钥、本机会话目录 — 见 [REPO_HYGIENE.md](../REPO_HYGIENE.md)
+Grok GUI 通过 Agent Client Protocol（ACP）与本机的 `grok agent stdio` 进程通信。登录凭据由 Grok Build 管理，桌面设置另有独立的配置文件。[配置参考](../CONFIGURATION.md)
 
 ## 许可证
 
-MIT — 见 [LICENSE](../../LICENSE)。
+Grok GUI 是由 `MingChous-jpg` 维护的社区项目，使用 MIT 许可证。[LICENSE](../../LICENSE)
