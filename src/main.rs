@@ -115,6 +115,8 @@ fn main() {
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([win_w, win_h])
         .with_min_inner_size([540.0, 580.0])
+        // Keep the eframe storage path used before the product rename.
+        .with_app_id("Grok Desktop")
         .with_title(window_title)
         .with_active(true)
         .with_visible(true)

@@ -113,8 +113,8 @@ cargo build --release
 Windows packaging:
 
 ```powershell
-.\packaging\build-release.ps1
-# → dist\GrokDesktop-<ver>-windows-x64-*.zip
+.\packaging\build-setup.ps1
+# → dist\GrokDesktop-Setup-<ver>-windows-x64.exe
 ```
 
 ## CI & releases
@@ -122,15 +122,15 @@ Windows packaging:
 | Workflow | Trigger | Output |
 |----------|---------|--------|
 | **CI** | push / PR | Tests + build check |
-| **Release** | tag `v*.*.*` or manual | **GitHub Release** with downloadable zips |
+| **Release** | tag `v*.*.*` or manual | **GitHub Release** with Windows Setup, portable EXE, and macOS binary |
 | **Pages** | `preview/**` | Static landing (enable Pages in settings) |
 
-**Publish a version:**
+**Publish a version:** Commit matching versions in `Cargo.toml` and `Cargo.lock` first.
 
 ```bash
-git tag v0.1.0
-git push origin v0.1.0
-# or: Actions → Release → Run workflow → version 0.1.0
+git tag v0.2.3
+git push origin v0.2.3
+# or: Actions → Release → Run workflow → version 0.2.3
 ```
 
 See [docs/RELEASE.md](docs/RELEASE.md).

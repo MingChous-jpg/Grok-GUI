@@ -2,11 +2,11 @@
 
 All notable changes to **Grok GUI** (`MingChous-jpg/Grok-GUI`) are documented here.
 
-## [0.2.1] — 2026-12-03
+## [0.2.2] — 2026-12-03
 
 - First Grok GUI release under MingChous-jpg, with downloads and desktop update checks served by the new repository.
 - Carries forward the redesigned desktop, GPU ambient light, full-page logs and help, and optional Grok CLI installation.
-- Keeps the Windows installer identity and local data directory for existing installations.
+- Keeps the Windows installer identity, window placement, and local app data for existing installations.
 
 ## [0.2.0] — 2026-12-02
 

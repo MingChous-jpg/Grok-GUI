@@ -29,13 +29,13 @@ grok login
 ### Tag
 
 ```bash
-git tag v0.2.1
-git push origin v0.2.1
+git tag v0.2.3
+git push origin v0.2.3
 ```
 
 ### Or Actions UI
 
-**Actions → Release → Run workflow** → version `0.2.1`
+**Actions → Release → Run workflow** → version `0.2.3`
 
 Wait until green → open **Releases** → Setup.exe is attached.
 
@@ -43,9 +43,9 @@ Wait until green → open **Releases** → Setup.exe is attached.
 
 ```powershell
 # Install Inno Setup 6 once: https://jrsoftware.org/isinfo.php
-.\packaging\build-setup.ps1 -Version 0.2.1
-# → dist\GrokDesktop-Setup-0.2.1-windows-x64.exe
-# → dist\GrokDesktop-0.2.1-windows-x64.exe  (portable)
+.\packaging\build-setup.ps1
+# → dist\GrokDesktop-Setup-<version>-windows-x64.exe
+# → dist\GrokDesktop-<version>-windows-x64.exe  (portable)
 ```
 
 ## CI overview
@@ -58,6 +58,6 @@ Wait until green → open **Releases** → Setup.exe is attached.
 
 ## Versioning
 
-- Tag: `v0.2.1`
+- Example tag `v0.2.3`.
 - Update `Cargo.toml` and `Cargo.lock` and commit them before creating the matching tag.
 - Changelog: [CHANGELOG.md](../CHANGELOG.md)

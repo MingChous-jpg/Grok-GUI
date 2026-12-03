@@ -64,12 +64,12 @@ grok login
 ## 如何打指定版本包（维护者）
 
 ```bash
-# 推荐：打 tag 触发 CI 自动打包并上传到 Releases
-git tag v0.1.0
-git push origin v0.1.0
+# 先提交 Cargo.toml 和 Cargo.lock 中的相同版本，再推送标签
+git tag v0.2.3
+git push origin v0.2.3
 ```
 
-或在 GitHub：**Actions → Release → Run workflow**，填写版本号 `0.1.0`。
+也可在 GitHub Actions 中运行 Release，填写同一版本号。
 
 详见 [RELEASE.md](../RELEASE.md)。
 
@@ -104,7 +104,7 @@ cargo run --bin GrokDesktop
 cargo test --test core_logic
 ```
 
-Windows 打包：`.\packaging\build-release.ps1`
+Windows 打包：`.\packaging\build-setup.ps1`
 
 ## 配置与隐私
 
