@@ -1,5 +1,4 @@
-// Release: no console window. Debug: keep console for logs/panic.
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 use eframe::egui;
 use grok_app::{AppConfig, GrokApp};
@@ -57,6 +56,37 @@ fn append_crash_log(msg: &str) {
     eprintln!("[GrokApp] {msg}");
 }
 
+#[cfg(windows)]
+fn repair_startup_viewport(mut viewport: egui::ViewportBuilder) -> egui::ViewportBuilder {
+    let min_size = egui::Vec2::from(grok_app::win_chrome::MIN_WINDOW_SIZE);
+    // eframe applies saved geometry after the defaults, with its own 64 pt minimum.
+    if viewport.inner_size.is_some_and(|size| {
+        !size.is_finite() || size.x < min_size.x || size.y < min_size.y
+    }) {
+        append_crash_log("startup: discarded undersized saved window geometry");
+        viewport.inner_size = Some(min_size);
+        viewport.position = None;
+    } else if viewport.position.is_some_and(|position| !position.is_finite()) {
+        viewport.position = None;
+    }
+    viewport
+}
+
+#[cfg(windows)]
+fn show_startup_error(error: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+
+    let title: Vec<_> = "Grok GUI".encode_utf16().chain([0]).collect();
+    let message: Vec<_> = format!(
+        "Grok GUI 启动失败 / Grok GUI could not start.\n\n{error}\n\n日志 / Log: {}",
+        crash_log_path().display()
+    )
+    .encode_utf16()
+    .chain([0])
+    .collect();
+    unsafe { MessageBoxW(std::ptr::null_mut(), message.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR) };
+}
+
 fn main() {
     panic::set_hook(Box::new(|info| {
         let loc = info
@@ -104,8 +134,9 @@ fn main() {
     // Default size is large enough that sidebar + chat + composer fit on
     // typical 1080p / 125% DPI desktops without clipping the input bar.
     // Enforce a floor so older configs with a short height still show the composer.
-    let win_w = config.window_width.clamp(540.0, 2400.0);
-    let win_h = config.window_height.clamp(580.0, 1600.0);
+    let min_size = grok_app::win_chrome::MIN_WINDOW_SIZE;
+    let win_w = config.window_width.clamp(min_size[0], 2400.0);
+    let win_h = config.window_height.clamp(min_size[1], 1600.0);
 
     // App icon from official Grok mark (reference/grok-app icons).
     let app_icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).ok();
@@ -114,7 +145,7 @@ fn main() {
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([win_w, win_h])
-        .with_min_inner_size([540.0, 580.0])
+        .with_min_inner_size(min_size)
         // Keep the eframe storage path used before the product rename.
         .with_app_id("Grok Desktop")
         .with_title(window_title)
@@ -129,6 +160,8 @@ fn main() {
 
     let options = eframe::NativeOptions {
         viewport,
+        #[cfg(windows)]
+        window_builder: Some(Box::new(repair_startup_viewport)),
         persist_window: true,
         centered: false,
         hardware_acceleration: eframe::HardwareAcceleration::Preferred,
@@ -161,15 +194,8 @@ fn main() {
         Ok(()) => append_crash_log("shutdown: clean exit"),
         Err(e) => {
             append_crash_log(&format!("run_native FAILED: {e}"));
-            eprintln!("\nGrokApp 启动失败: {e}");
-            eprintln!("日志: {}", crash_log_path().display());
-            // Keep console open when double-clicked via bat
             #[cfg(windows)]
-            {
-                eprintln!("按回车键退出…");
-                let mut s = String::new();
-                let _ = std::io::stdin().read_line(&mut s);
-            }
+            show_startup_error(&e.to_string());
             std::process::exit(1);
         }
     }

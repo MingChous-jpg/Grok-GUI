@@ -2,6 +2,18 @@
 
 All notable changes to **Grok GUI** (`MingChous-jpg/Grok-GUI`) are documented here.
 
+## [0.3.1] — 2026-12-03
+
+- Read balances, quotas, and billing multipliers from compatible providers, including Sub2API and New API. Show the source and retain local estimates when upstream data is unavailable.
+- Recover undersized saved windows on Windows and display a native error dialog if startup fails.
+- Run Grok CLI in the background and open sign-in in the browser without a console window.
+
+## [0.3.0] — 2026-12-03
+
+- Added custom providers, model switching, and a usage dashboard for requests, tokens, and estimated costs.
+- Added file context, per-chat drafts, unread and activity indicators, and chat management actions.
+- Added tool timelines, diff review, message retry and branching, and Markdown export.
+
 ## [0.2.2] — 2026-12-03
 
 - First Grok GUI release under MingChous-jpg, with downloads and desktop update checks served by the new repository.

@@ -1,6 +1,8 @@
 #[cfg(windows)]
 const NORMAL_RECT: &str = "win32_normal_window_rect";
 
+pub const MIN_WINDOW_SIZE: [f32; 2] = [540.0, 580.0];
+
 fn chrome_id() -> egui::Id {
     egui::Id::new("native_chrome")
 }
@@ -164,11 +166,19 @@ fn restore_maximized_placement(
         Graphics::Gdi::{
             GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
         },
-        UI::WindowsAndMessaging::{
-            GetWindowPlacement, IsZoomed, SetWindowPlacement, WINDOWPLACEMENT,
+        UI::{
+            HiDpi::GetDpiForWindow,
+            WindowsAndMessaging::{GetWindowPlacement, IsZoomed, SetWindowPlacement, WINDOWPLACEMENT},
         },
     };
-    if unsafe { IsZoomed(hwnd) } == 0 || left >= right || top >= bottom {
+    if unsafe { IsZoomed(hwnd) } == 0 {
+        return;
+    }
+    let scale = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0;
+    let [min_width, min_height] = MIN_WINDOW_SIZE.map(|size| (size * scale).round() as i32);
+    let width = right.saturating_sub(left);
+    let height = bottom.saturating_sub(top);
+    if width < min_width || height < min_height {
         return;
     }
     let mut placement: WINDOWPLACEMENT = unsafe { std::mem::zeroed() };
@@ -183,8 +193,8 @@ fn restore_maximized_placement(
     }
     let work_width = info.rcWork.right - info.rcWork.left;
     let work_height = info.rcWork.bottom - info.rcWork.top;
-    let width = right.saturating_sub(left).min(work_width);
-    let height = bottom.saturating_sub(top).min(work_height);
+    let width = width.min(work_width);
+    let height = height.min(work_height);
     let x = left.clamp(
         info.rcMonitor.left,
         info.rcMonitor.left + work_width - width,

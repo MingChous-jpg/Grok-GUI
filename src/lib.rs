@@ -24,6 +24,7 @@ pub mod transcript;
 pub mod ui;
 pub mod update;
 pub mod usage;
+mod provider_billing;
 pub mod win_chrome;
 
 pub use app::GrokApp;

@@ -1,13 +1,148 @@
 use super::*;
 use crate::{
-    providers::CLI,
+    provider_billing::{self, FetchError, Snapshot},
+    providers::{Provider, CLI},
     ui::{
         desktop::tr,
         usage::{EditAction, PageAction},
     },
 };
 
+type SyncResult = (Provider, Result<Snapshot, FetchError>);
+
+#[derive(Default)]
+pub(super) struct ProviderSync {
+    pending: Vec<String>,
+    results: Option<std_mpsc::Receiver<SyncResult>>,
+    messages: std::collections::HashMap<String, String>,
+    attempted: std::collections::HashMap<String, std::time::Instant>,
+}
+
 impl GrokApp {
+    fn sync_provider_billing(&mut self, ctx: &egui::Context, ids: Option<&str>) {
+        if self.provider_sync.results.is_some() {
+            return;
+        }
+        let targets: Vec<_> = self
+            .providers
+            .entries
+            .iter()
+            .filter(|provider| ids.is_none_or(|id| id == provider.id))
+            .filter(|provider| provider.has_key())
+            .cloned()
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        self.provider_sync.pending = targets.iter().map(|provider| provider.id.clone()).collect();
+        let now = std::time::Instant::now();
+        for id in &self.provider_sync.pending {
+            self.provider_sync.attempted.insert(id.clone(), now);
+        }
+        let (tx, rx) = std_mpsc::channel();
+        self.provider_sync.results = Some(rx);
+        let ctx = ctx.clone();
+        self.rt.spawn_blocking(move || {
+            for provider in targets {
+                let result = provider
+                    .key()
+                    .and_then(|key| Ok((key, provider.account_access()?)))
+                    .map_err(|_| FetchError::Credentials)
+                    .and_then(|(key, access)| {
+                        provider_billing::fetch(&provider.base_url, &key, access.as_ref())
+                    });
+                if tx.send((provider, result)).is_err() {
+                    return;
+                }
+                ctx.request_repaint();
+            }
+            drop(tx);
+            ctx.request_repaint();
+        });
+    }
+
+    pub(super) fn poll_provider_sync(&mut self) {
+        let Some(rx) = &self.provider_sync.results else {
+            return;
+        };
+        let mut results = Vec::new();
+        loop {
+            match rx.try_recv() {
+                Ok((target, result)) => {
+                    self.provider_sync.pending.retain(|id| *id != target.id);
+                    results.push((target, result));
+                }
+                Err(std_mpsc::TryRecvError::Empty) => break,
+                Err(std_mpsc::TryRecvError::Disconnected) => {
+                    self.provider_sync.results = None;
+                    for id in self.provider_sync.pending.drain(..) {
+                        self.provider_sync
+                            .messages
+                            .insert(id, tr("Sync interrupted", "同步中断").to_owned());
+                    }
+                    break;
+                }
+            }
+        }
+        if results.is_empty() {
+            return;
+        }
+        let mut next = self.providers.clone();
+        let mut changed = Vec::new();
+        for (target, result) in results {
+            let Some(provider) = next.entries.iter_mut().find(|p| p.id == target.id) else {
+                continue;
+            };
+            if !provider.same_billing_target(&target) {
+                continue;
+            }
+            match result {
+                Ok(snapshot) => {
+                    changed.push(provider.id.clone());
+                    self.provider_sync.messages.remove(&provider.id);
+                    provider.upstream = Some(snapshot);
+                }
+                Err(error) => {
+                    let message = match error {
+                        FetchError::Credentials => tr(
+                            "Upstream rejected the key or it could not be read.",
+                            "上游拒绝了密钥，或本地无法读取密钥。",
+                        ),
+                        FetchError::Unavailable => tr(
+                            "Upstream unavailable. Try again later.",
+                            "上游暂时不可用，可稍后重试。",
+                        ),
+                        FetchError::Unsupported => tr(
+                            "This endpoint did not return supported billing data.",
+                            "此端点未返回受支持的计费数据。",
+                        ),
+                    };
+                    self.provider_sync
+                        .messages
+                        .insert(provider.id.clone(), message.to_owned());
+                }
+            }
+        }
+        if changed.is_empty() {
+            return;
+        }
+        match next.save() {
+            Ok(()) => {
+                self.providers = next;
+                self.usage_page.invalidate();
+            }
+            Err(error) => {
+                for id in changed {
+                    self.provider_sync.messages.insert(
+                        id,
+                        tr("Could not save billing data.", "无法保存上游计费数据。").to_owned(),
+                    );
+                }
+                self.report_provider_error(error);
+            }
+        }
+    }
+
     pub(super) fn open_usage(&mut self, ctx: &egui::Context) {
         self.rename_draft = None;
         ctx.memory_mut(|memory| memory.close_popup());
@@ -15,6 +150,24 @@ impl GrokApp {
         self.compact_sidebar_open = false;
         self.usage_page.show_analytics();
         self.provider_editor.close();
+        if let Some(provider) = self
+            .providers
+            .current()
+            .filter(|_| !self.usage_page.is_demo())
+        {
+            let due = self
+                .provider_sync
+                .attempted
+                .get(&provider.id)
+                .is_none_or(|last| last.elapsed() >= std::time::Duration::from_secs(5 * 60));
+            let stale = provider.upstream.as_ref().is_none_or(|snapshot| {
+                chrono::Utc::now() - snapshot.fetched_at >= chrono::Duration::minutes(5)
+            });
+            if due && stale {
+                let id = provider.id.clone();
+                self.sync_provider_billing(ctx, Some(&id));
+            }
+        }
     }
 
     pub(super) fn ui_usage(&mut self, ui: &mut Ui) {
@@ -34,7 +187,15 @@ impl GrokApp {
             return;
         }
         self.provider_editor.close();
-        match self.usage_page.show(ui, &self.usage, &self.providers) {
+        let syncing = self.provider_sync.results.is_some();
+        let current_message = self.provider_sync.messages.get(&self.providers.active);
+        match self.usage_page.show(
+            ui,
+            &self.usage,
+            &self.providers,
+            syncing,
+            current_message.map(String::as_str),
+        ) {
             Some(PageAction::Refresh) => {
                 match crate::usage::Ledger::load() {
                     Ok(mut latest) => {
@@ -46,6 +207,9 @@ impl GrokApp {
                         .push_level(LogLevel::Warn, format!("无法刷新用量 · {error}")),
                 }
                 self.usage_page.invalidate();
+                if !self.usage_page.is_demo() {
+                    self.sync_provider_billing(ui.ctx(), None);
+                }
             }
             Some(PageAction::Manage) => {
                 self.usage_page.show_providers();
@@ -171,9 +335,14 @@ impl GrokApp {
 
     pub(super) fn ui_provider_settings(&mut self, ui: &mut Ui) {
         let busy = self.prompt_active();
-        let action = self
-            .provider_editor
-            .show(ui, &self.providers, &self.usage, busy);
+        let action = self.provider_editor.show(
+            ui,
+            &self.providers,
+            &self.usage,
+            busy,
+            &self.provider_sync.pending,
+            &self.provider_sync.messages,
+        );
         let Some(action) = action else { return };
         let mut next = self.providers.clone();
         let reconnect = match action {
@@ -181,9 +350,20 @@ impl GrokApp {
                 self.switch_provider(ui.ctx(), &id);
                 return;
             }
-            EditAction::Save(provider) => {
+            EditAction::Sync(id) => {
+                self.sync_provider_billing(ui.ctx(), Some(&id));
+                return;
+            }
+            EditAction::Save(mut provider) => {
                 let active = provider.id == next.active;
                 if let Some(old) = next.entries.iter_mut().find(|p| p.id == provider.id) {
+                    if old.same_billing_target(&provider) {
+                        provider.upstream = old.upstream.clone();
+                    } else {
+                        provider.upstream = None;
+                        self.provider_sync.messages.remove(&provider.id);
+                        self.provider_sync.attempted.remove(&provider.id);
+                    }
                     *old = provider;
                 } else {
                     next.entries.push(provider);
@@ -193,6 +373,8 @@ impl GrokApp {
             EditAction::Delete(id) => {
                 let active = id == next.active;
                 next.entries.retain(|p| p.id != id);
+                self.provider_sync.messages.remove(&id);
+                self.provider_sync.attempted.remove(&id);
                 if active {
                     next.activate(CLI);
                 }

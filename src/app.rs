@@ -93,6 +93,7 @@ pub struct GrokApp {
     usage: crate::usage::Ledger,
     usage_page: crate::ui::usage::Page,
     provider_editor: crate::ui::usage::Editor,
+    provider_sync: usage_workspace::ProviderSync,
     quick_search: crate::ui::quick_search::Search,
     help_tab: crate::ui::help::HelpTab,
     sidebar_open: bool,
@@ -373,6 +374,7 @@ impl GrokApp {
             usage,
             usage_page: Default::default(),
             provider_editor: Default::default(),
+            provider_sync: Default::default(),
             help_tab: Default::default(),
             quick_search: Default::default(),
             compact_sidebar_open: false,
@@ -867,10 +869,10 @@ impl GrokApp {
         }
         self.onboarding_open = true;
         if let Err(message) = result {
-            self.error_banner = Some(message.clone());
             self.logs
                 .push_level(LogLevel::Error, format!("登录进程失败: {message}"));
         }
+        self.error_banner = Some(crate::i18n::t().status_login_failed.into());
         ctx.request_repaint();
     }
 
@@ -967,7 +969,7 @@ impl GrokApp {
             self.start_cli_install();
         }
         if actions.open_login {
-            self.run_grok_login();
+            self.run_grok_login(ctx);
         }
         if actions.open_sessions_focus {
             self.focus_sessions = true;
@@ -1774,7 +1776,7 @@ impl GrokApp {
             let info = outcome.as_ref().ok();
             let tokens = info.and_then(|r| r.usage);
             let model = info.and_then(|r| r.model.clone()).unwrap_or(model);
-            let multiplier = provider.as_ref().map_or(1.0, |p| p.multiplier);
+            let multiplier = provider.as_ref().map_or(1.0, |p| p.effective_multiplier());
             let cost = provider.as_ref().and_then(|p| {
                 let price = |name: &str, tokens| {
                     p.models.iter().find(|m| m.name == name)?.rates.map(|rates| rates.estimate(tokens, multiplier))
@@ -2240,8 +2242,8 @@ impl GrokApp {
             .or_else(|| options.first().map(|o| o.option_id.clone()))
     }
 
-    fn run_grok_login(&mut self) {
-        if self.login_started {
+    fn run_grok_login(&mut self, ctx: &egui::Context) {
+        if self.login_rx.is_some() {
             return;
         }
         let bin = match resolve_grok_binary(&self.config.grok_path) {
@@ -2255,28 +2257,19 @@ impl GrokApp {
         self.login_started = true;
         self.login_auth_stamp = auth_file_stamp();
         self.last_readiness_probe = None;
-        self.logs.push(format!("启动登录: {} login", bin.display()));
-        // Interactive login needs a real console window (not hidden).
-        // CREATE_NEW_CONSOLE so it doesn't steal/flash the GUI's console.
-        let spawn_result = {
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
-                std::process::Command::new(&bin)
-                    .arg("login")
-                    .creation_flags(CREATE_NEW_CONSOLE)
-                    .spawn()
-            }
-            #[cfg(not(windows))]
-            {
-                std::process::Command::new(&bin).arg("login").spawn()
-            }
-        };
+        self.error_banner = None;
+        self.logs.push("正在启动浏览器登录".into());
+        let spawn_result = crate::spawn_util::command(&bin)
+            .args(["login", "--oauth"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
         match spawn_result {
             Ok(mut child) => {
                 let (tx, rx) = std_mpsc::channel();
                 self.login_rx = Some(rx);
+                let ctx = ctx.clone();
                 std::thread::spawn(move || {
                     let result = child
                         .wait()
@@ -2289,12 +2282,14 @@ impl GrokApp {
                             }
                         });
                     let _ = tx.send(result);
+                    ctx.request_repaint();
                 });
             }
             Err(e) => {
                 self.login_started = false;
                 self.login_auth_stamp = None;
-                self.error_banner = Some(format!("启动 grok login 失败: {e}"));
+                self.logs.push_level(LogLevel::Error, format!("启动登录进程失败: {e}"));
+                self.error_banner = Some(crate::i18n::t().status_login_failed.into());
                 return;
             }
         }
@@ -3240,7 +3235,7 @@ impl GrokApp {
                                 install_clicked = true;
                             }
                         } else if !authenticated {
-                            if primary_button(ui, s.onboarding_login, true).clicked() {
+                            if primary_button(ui, s.onboarding_login, !self.login_started).clicked() {
                                 login_clicked = true;
                             }
                         }
@@ -3264,7 +3259,7 @@ impl GrokApp {
             self.start_cli_install();
         }
         if login_clicked {
-            self.run_grok_login();
+            self.run_grok_login(ctx);
         }
         if refresh_clicked {
             self.last_readiness_probe = None;
@@ -6996,6 +6991,7 @@ impl eframe::App for GrokApp {
         }
 
         self.poll_events(ctx);
+        self.poll_provider_sync();
         if self.visible_turn() {
             self.heal_tool_display_only();
         }

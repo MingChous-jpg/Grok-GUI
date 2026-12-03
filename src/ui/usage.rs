@@ -1,5 +1,6 @@
 use super::{desktop::tr, icons::IconKind, settings::workspace_nav, theme, widgets};
 use crate::{
+    provider_billing::{Balance, BalanceKind},
     providers::{Backend, Model, Provider, Providers, CLI},
     usage::{self, Analytics, HeatRange, Ledger, Outcome, Range, Rates, Request, Totals},
 };
@@ -92,6 +93,10 @@ impl Page {
     pub fn show_analytics(&mut self) {
         self.view = 0;
     }
+    pub fn is_demo(&self) -> bool {
+        self.demo
+    }
+
     pub fn editing_providers(&self) -> bool {
         self.view == 2
     }
@@ -101,6 +106,8 @@ impl Page {
         ui: &mut Ui,
         ledger: &Ledger,
         providers: &Providers,
+        syncing: bool,
+        sync_message: Option<&str>,
     ) -> Option<PageAction> {
         let today = Local::now().date_naive();
         let mut action = None;
@@ -135,7 +142,7 @@ impl Page {
                             }
                             if width >= 620.0 {
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if self.dates(ui) {
+                                    if self.dates(ui, syncing) {
                                         action = Some(PageAction::Refresh);
                                     }
                                 });
@@ -144,10 +151,17 @@ impl Page {
                         if width < 620.0 {
                             ui.add_space(5.0);
                             ui.horizontal_wrapped(|ui| {
-                                if self.dates(ui) {
+                                if self.dates(ui, syncing) {
                                     action = Some(PageAction::Refresh);
                                 }
                             });
+                        }
+                        if !self.demo {
+                            if syncing {
+                                note(ui, tr("Refreshing provider billing…", "正在查询上游计费…"));
+                            } else if let Some(message) = sync_message {
+                                note(ui, message);
+                            }
                         }
                         ui.add_space(12.0);
                         if self.demo
@@ -199,15 +213,19 @@ impl Page {
                         }
                         let credits = &self.credits.as_ref().unwrap().1;
                         let current = if self.demo {
-                            ("JOJO", 0.5, Some(38.20))
+                            (money(Some(38.20)), "JOJO · 0.50x".to_owned())
                         } else if let Some(provider) = providers.current() {
-                            (
-                                provider.name.as_str(),
-                                provider.multiplier,
+                            let upstream = provider.upstream.as_ref();
+                            let label = balance_label(
+                                upstream.and_then(|s| s.balance.as_ref()),
                                 balance(credits, &provider.id),
-                            )
+                            );
+                            let origin = upstream.and_then(|s| s.balance.as_ref().map(|_| s.source.label()))
+                                .unwrap_or(tr("Estimate", "本地估算"));
+                            let rate = provider.effective_multiplier();
+                            (label, format!("{} · {rate:.2}x · {origin}", provider.name))
                         } else {
-                            ("Grok CLI", 1.0, None)
+                            ("—".to_owned(), "Grok CLI · 1.00x".to_owned())
                         };
                         summary(ui, &analytics.total, current);
                         ui.add_space(10.0);
@@ -245,9 +263,12 @@ impl Page {
         action
     }
 
-    fn dates(&mut self, ui: &mut Ui) -> bool {
-        let refresh =
-            widgets::icon_text_button(ui, IconKind::Refresh, tr("Refresh", "刷新")).clicked();
+    fn dates(&mut self, ui: &mut Ui, syncing: bool) -> bool {
+        let refresh = ui.add_enabled_ui(!syncing, |ui| {
+            widgets::icon_text_button(ui, IconKind::Refresh, tr("Refresh", "刷新"))
+                .on_hover_text(tr("Refresh requests and upstream balances", "刷新请求记录和上游余额"))
+                .clicked()
+        }).inner && !syncing;
         let values = [Range::Today, Range::Week, Range::Month, Range::All];
         let mut index = values
             .iter()
@@ -384,7 +405,18 @@ fn balance(credits: &[(String, Option<f64>)], id: &str) -> Option<f64> {
         .and_then(|(_, credit)| *credit)
 }
 
-fn summary(ui: &mut Ui, totals: &Totals, current: (&str, f64, Option<f64>)) {
+fn balance_label(upstream: Option<&Balance>, estimated: Option<f64>) -> String {
+    let Some(upstream) = upstream else { return money(estimated) };
+    if upstream.kind == BalanceKind::UnlimitedKey {
+        return tr("Unlimited key", "Key 不限额度").to_owned();
+    }
+    if upstream.unit.eq_ignore_ascii_case("USD") {
+        return money(upstream.amount);
+    }
+    upstream.amount.map_or_else(|| "—".to_owned(), |amount| format!("{amount:.2} {}", upstream.unit))
+}
+
+fn summary(ui: &mut Ui, totals: &Totals, current: (String, String)) {
     let values = [
         (
             tr("Estimated cost", "估算费用"),
@@ -436,8 +468,8 @@ fn summary(ui: &mut Ui, totals: &Totals, current: (&str, f64, Option<f64>)) {
         ),
         (
             tr("Active balance", "当前供应商余额"),
-            money(current.2),
-            format!("{} · {:.2}x", current.0, current.1),
+            current.0,
+            current.1,
         ),
     ];
     card(ui, |ui| {
@@ -1078,7 +1110,13 @@ fn details(
                             };
                             let mut amount = balance(credits, id);
                             let mut quota = found.and_then(|p| p.quota);
-                            let mut multiplier = found.map(|p| p.multiplier);
+                            let mut multiplier = found.map(Provider::effective_multiplier);
+                            let upstream = found.and_then(|p| p.upstream.as_ref());
+                            let upstream_balance = upstream.and_then(|s| s.balance.as_ref());
+                            if let Some(balance) = upstream_balance {
+                                amount = balance.amount;
+                                quota = balance.limit;
+                            }
                             if demo {
                                 if let Some((value, cap, rate)) = match id {
                                     "demo-jo" => Some((38.20, 50.0, 0.5)),
@@ -1126,7 +1164,11 @@ fn details(
                             });
                             ui.horizontal(|ui| {
                                 ui.vertical(|ui| {
-                                    mono(ui, money(amount), theme::TEXT());
+                                    let label = balance_label(upstream_balance, amount);
+                                    let response = ui.label(RichText::new(label).monospace().color(theme::TEXT()));
+                                    if let Some(snapshot) = upstream.filter(|s| s.balance.is_some()) {
+                                        response.on_hover_text(format!("{} · {}", snapshot.source.label(), snapshot.fetched_at.with_timezone(&Local).format("%Y-%m-%d %H:%M")));
+                                    }
                                     if let (Some(amount), Some(quota)) =
                                         (amount, quota.filter(|&q| q > 0.0))
                                     {
@@ -1294,6 +1336,8 @@ fn requests(ui: &mut Ui, analytics: &Analytics, records: &[Request], page: &mut 
 pub struct Editor {
     draft: Option<Provider>,
     secret: String,
+    billing_secret: String,
+    clear_billing_secret: bool,
     reveal: bool,
     calibrate: bool,
     delete: bool,
@@ -1304,6 +1348,7 @@ pub enum EditAction {
     Save(Provider),
     Activate(String),
     Delete(String),
+    Sync(String),
 }
 
 impl Editor {
@@ -1317,6 +1362,8 @@ impl Editor {
         providers: &Providers,
         ledger: &Ledger,
         busy: bool,
+        syncing: &[String],
+        sync_messages: &std::collections::HashMap<String, String>,
     ) -> Option<EditAction> {
         let mut action = None;
         ScrollArea::vertical().id_salt("providers_page").auto_shrink([false, false]).show(ui, |ui| {
@@ -1393,7 +1440,46 @@ impl Editor {
                             if let Some(original) = original {
                                 let amount = usage::balance(original.balance, original.calibrated_at, &original.id, &ledger.requests);
                                 ui.horizontal_wrapped(|ui| {
-                                    note(ui, format!("{} {}", tr("Estimated balance", "当前估算余额"), money(amount)));
+                                    let pending = syncing.iter().any(|id| *id == original.id);
+                                    let label = if pending { tr("Syncing…", "正在同步…") } else { tr("Sync from upstream", "从上游同步") };
+                                    if ui.add_enabled_ui(syncing.is_empty(), |ui| widgets::icon_text_button(ui, IconKind::Refresh, label).clicked()).inner && syncing.is_empty() {
+                                        action = Some(EditAction::Sync(original.id.clone()));
+                                    }
+                                    if let Some(snapshot) = &original.upstream {
+                                        note(ui, format!("{} · {}", snapshot.source.label(), snapshot.fetched_at.with_timezone(&Local).format("%Y-%m-%d %H:%M")));
+                                    }
+                                });
+                                if let Some(message) = sync_messages.get(&original.id) {
+                                    note(ui, message);
+                                }
+                                if let Some(snapshot) = &original.upstream {
+                                    ui.horizontal_wrapped(|ui| {
+                                        if let Some(balance) = &snapshot.balance {
+                                            let title = match balance.kind {
+                                                BalanceKind::Wallet => tr("Wallet balance", "账户余额"),
+                                                BalanceKind::Subscription => tr("Remaining subscription quota", "订阅剩余额度"),
+                                                BalanceKind::KeyQuota => tr("Remaining key quota", "Key 剩余额度"),
+                                                BalanceKind::UnlimitedKey => tr("Key quota", "Key 额度"),
+                                            };
+                                            note(ui, format!("{title} · {}", balance_label(Some(balance), None)));
+                                        }
+                                        if let Some(rate) = snapshot.multiplier {
+                                            note(ui, format!("{} · {rate:.2}x", tr("Upstream multiplier", "上游倍率")));
+                                        } else {
+                                            note(ui, tr("Using the manual multiplier", "当前采用手填倍率"));
+                                        }
+                                    });
+                                    if snapshot.balance.as_ref().is_some_and(|b| b.kind == BalanceKind::UnlimitedKey) {
+                                        let hint = if original.has_billing_token() {
+                                            tr("The wallet balance is unavailable. Check the access token and user ID.", "上游未返回钱包余额，请检查账户访问令牌和用户 ID。")
+                                        } else {
+                                            tr("For a New API wallet, save an account access token and user ID, then sync again.", "如需读取 New API 钱包，请保存账户访问令牌和用户 ID 后重新同步。")
+                                        };
+                                        note(ui, hint);
+                                    }
+                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    note(ui, format!("{} {}", tr("Local estimate", "本地估算余额"), money(amount)));
                                     if widgets::ghost_button(ui, tr("Calibrate", "校准余额")).clicked() {
                                         self.calibrate = true;
                                         draft.balance = amount.map(|amount| amount.max(0.0));
@@ -1405,9 +1491,25 @@ impl Editor {
                                     optional_amount(ui, tr("Balance $", "余额 $"), &mut draft.balance);
                                 }
                                 optional_amount(ui, tr("Quota $", "总额度 $"), &mut draft.quota);
-                                note(ui, tr("Multiplier", "消耗倍率"));
+                                note(ui, tr("Fallback multiplier", "手填倍率"));
                                 ui.add(egui::DragValue::new(&mut draft.multiplier).range(0.0..=1_000.0).speed(0.05).fixed_decimals(2).suffix("x"));
                             });
+                            ui.separator();
+                            egui::CollapsingHeader::new(tr("New API account balance (optional)", "New API 账户余额（可选）"))
+                                .id_salt("billing_account").show(ui, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        field(ui, tr("User ID", "用户 ID"), &mut draft.billing_user, 90.0, "");
+                                        ui.add(egui::TextEdit::singleline(&mut self.billing_secret).password(true)
+                                            .desired_width(150.0).hint_text(if draft.has_billing_token() {
+                                                "••••••••••••"
+                                            } else {
+                                                tr("Access token", "账户访问令牌")
+                                            }));
+                                        if draft.has_billing_token() {
+                                            ui.checkbox(&mut self.clear_billing_secret, tr("Clear saved token", "清除已保存令牌"));
+                                        }
+                                    });
+                                });
                             ui.separator();
                             heading(ui, tr("Models and USD per 1M tokens", "模型与单价（美元／百万 Token）"));
                             let mut remove = None;
@@ -1446,7 +1548,21 @@ impl Editor {
                                     if self.calibrate || original.is_none() { candidate.calibrated_at = chrono::Utc::now(); }
                                     let result = (|| {
                                         if !self.secret.trim().is_empty() { candidate.set_key(&self.secret)?; }
-                                        candidate.validate()
+                                        candidate.billing_user = candidate.billing_user.trim().to_owned();
+                                        candidate.validate()?;
+                                        let changed_origin = original.is_some_and(|saved| {
+                                            url::Url::parse(&saved.base_url).map(|url| url.origin()).ok()
+                                                != url::Url::parse(&candidate.base_url).map(|url| url.origin()).ok()
+                                        });
+                                        if self.clear_billing_secret {
+                                            candidate.set_billing_token("")?;
+                                        } else if !self.billing_secret.trim().is_empty() {
+                                            candidate.set_billing_token(&self.billing_secret)?;
+                                        } else if changed_origin && candidate.has_billing_token() {
+                                            candidate.set_billing_token("")?;
+                                            candidate.billing_user.clear();
+                                        }
+                                        Ok::<_, anyhow::Error>(())
                                     })();
                                     match result {
                                         Ok(()) => action = Some(EditAction::Save(candidate)),

@@ -100,7 +100,7 @@ impl AcpClient {
             ),
         });
 
-        let mut cmd = Command::new(&binary);
+        let mut cmd = Command::from(crate::spawn_util::command(&binary));
         if let Some(provider) = provider {
             provider.apply(&mut cmd);
         }
@@ -109,12 +109,6 @@ impl AcpClient {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-
-        // Hide console window for the child agent on Windows GUI builds.
-        #[cfg(windows)]
-        {
-            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-        }
 
         let mut child = cmd
             .spawn()

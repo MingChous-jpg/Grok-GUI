@@ -4,7 +4,11 @@ use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::{config::AppConfig, usage::Rates};
+use crate::{
+    config::AppConfig,
+    provider_billing::{AccountAccess, Snapshot},
+    usage::Rates,
+};
 
 pub const CLI: &str = "cli";
 const KEY_ENV: &str = "GROK_GUI_PROVIDER_KEY";
@@ -55,6 +59,12 @@ pub struct Provider {
     pub calibrated_at: DateTime<Utc>,
     pub multiplier: f64,
     key: Vec<u8>,
+    #[serde(default)]
+    billing_token: Vec<u8>,
+    #[serde(default)]
+    pub(crate) billing_user: String,
+    #[serde(default)]
+    pub(crate) upstream: Option<Snapshot>,
 }
 
 impl Provider {
@@ -72,6 +82,9 @@ impl Provider {
             calibrated_at: Utc::now(),
             multiplier: 1.0,
             key: Vec::new(),
+            billing_token: Vec::new(),
+            billing_user: String::new(),
+            upstream: None,
         }
     }
 
@@ -97,12 +110,54 @@ impl Provider {
     }
 
     pub fn set_key(&mut self, key: &str) -> Result<()> {
-        self.key = crypt(key.trim().as_bytes(), true)?;
+        let key = key.trim();
+        if self.key().ok().as_deref() != Some(key) {
+            self.key = crypt(key.as_bytes(), true)?;
+            self.upstream = None;
+        }
         Ok(())
     }
 
     pub fn has_key(&self) -> bool {
         !self.key.is_empty()
+    }
+
+    pub(crate) fn effective_multiplier(&self) -> f64 {
+        self.upstream
+            .as_ref()
+            .and_then(|snapshot| snapshot.multiplier)
+            .unwrap_or(self.multiplier)
+    }
+
+    pub(crate) fn same_billing_target(&self, other: &Self) -> bool {
+        self.base_url == other.base_url
+            && self.key == other.key
+            && self.billing_token == other.billing_token
+            && self.billing_user == other.billing_user
+    }
+
+    pub(crate) fn has_billing_token(&self) -> bool {
+        !self.billing_token.is_empty()
+    }
+
+    pub(crate) fn set_billing_token(&mut self, token: &str) -> Result<()> {
+        if token.trim().is_empty() {
+            self.billing_token.clear();
+        } else {
+            self.billing_token = crypt(token.trim().as_bytes(), true)?;
+        }
+        self.upstream = None;
+        Ok(())
+    }
+
+    pub(crate) fn account_access(&self) -> Result<Option<AccountAccess>> {
+        if !self.has_billing_token() {
+            return Ok(None);
+        }
+        Ok(Some(AccountAccess {
+            token: String::from_utf8(crypt(&self.billing_token, false)?)?,
+            user_id: self.billing_user.clone(),
+        }))
     }
 
     pub fn validate(&mut self) -> Result<()> {
@@ -398,8 +453,15 @@ mod tests {
     fn provider_json_contains_only_protected_key() {
         let mut provider = Provider::new();
         provider.set_key("test-key-only").unwrap();
+        provider.set_billing_token("test-wallet-token").unwrap();
         let json = serde_json::to_string(&provider).unwrap();
         assert!(!json.contains("test-key-only"));
+        assert!(!json.contains("test-wallet-token"));
+        assert_eq!(
+            serde_json::from_str::<Provider>(&json).unwrap()
+                .account_access().unwrap().unwrap().token,
+            "test-wallet-token"
+        );
         assert_eq!(
             serde_json::from_str::<Provider>(&json)
                 .unwrap()
