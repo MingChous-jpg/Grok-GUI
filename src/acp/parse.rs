@@ -59,6 +59,7 @@ pub fn session_update_to_events(update: &Value) -> Vec<AgentEvent> {
                 kind,
                 status,
                 raw_input,
+                output: extract_tool_content(update),
             }]
         }
         "tool_call_update" => {
@@ -274,11 +275,25 @@ fn first_u64(v: &Value, keys: &[&str]) -> Option<u64> {
     None
 }
 
-fn extract_tool_content(update: &Value) -> Option<String> {
+pub fn extract_tool_content(update: &Value) -> Option<String> {
     if let Some(arr) = update.get("content").and_then(|c| c.as_array()) {
         let s = arr
             .iter()
             .filter_map(|item| {
+                if item.get("type").and_then(Value::as_str) == Some("diff") {
+                    let path = item.get("path").and_then(Value::as_str)?;
+                    let before = item
+                        .get("oldText")
+                        .or_else(|| item.get("old_text"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let after = item
+                        .get("newText")
+                        .or_else(|| item.get("new_text"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    return Some(crate::diff::from_edit(path, before, after));
+                }
                 item.pointer("/content/text")
                     .and_then(|t| t.as_str())
                     .or_else(|| item.get("text").and_then(|t| t.as_str()))
@@ -290,7 +305,30 @@ fn extract_tool_content(update: &Value) -> Option<String> {
             return Some(s);
         }
     }
-    None
+    update
+        .get("rawOutput")
+        .or_else(|| update.get("raw_output"))
+        .and_then(|value| {
+            value
+                .as_str()
+                .or_else(|| value.get("diff").and_then(Value::as_str))
+                .or_else(|| value.get("output").and_then(Value::as_str))
+                .or_else(|| value.get("stdout").and_then(Value::as_str))
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned)
+        })
+}
+
+pub fn append_tool_output(output: &mut String, next: Option<String>) {
+    let Some(next) = next.filter(|value| !value.trim().is_empty()) else {
+        return;
+    };
+    if next.starts_with(output.as_str()) {
+        *output = next;
+    } else if !output.ends_with(&next) {
+        output.push('\n');
+        output.push_str(&next);
+    }
 }
 
 pub fn extract_text_content(update: &Value) -> String {

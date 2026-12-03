@@ -183,6 +183,44 @@ pub fn icon_btn(ui: &mut Ui, kind: IconKind, tip: &str) -> Response {
 }
 
 pub fn icon_btn_selected(ui: &mut Ui, kind: IconKind, tip: &str, selected: bool) -> Response {
+    icon_button(ui, kind, tip, selected).on_hover_text(tip)
+}
+
+pub fn rail_button(ui: &mut Ui, kind: IconKind, tip: &str, selected: bool) -> Response {
+    let response = icon_button(ui, kind, tip, selected);
+    rail_tooltip(&response, tip);
+    response
+}
+
+pub fn rail_tooltip(response: &Response, tip: &str) {
+    let ctx = &response.ctx;
+    let id = response.id.with("rail_tooltip");
+    if !response.hovered() || ctx.memory(|memory| memory.any_popup_open()) {
+        ctx.data_mut(|data| data.remove::<f64>(id));
+        return;
+    }
+    let now = ctx.input(|input| input.time);
+    let since = ctx.data_mut(|data| *data.get_temp_mut_or_insert_with(id, || now));
+    let remaining = f64::from(ctx.style().interaction.tooltip_delay) - (now - since);
+    if remaining > 0.0 {
+        ctx.request_repaint_after_secs(remaining as f32);
+        return;
+    }
+    let viewport = ctx.screen_rect().shrink(8.0);
+    egui::Area::new(id)
+        .order(egui::Order::Tooltip)
+        .fixed_pos(egui::pos2(response.rect.right() + 8.0, response.rect.top()))
+        .constrain_to(viewport)
+        .interactable(false)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.label(tip);
+            });
+        });
+}
+
+fn icon_button(ui: &mut Ui, kind: IconKind, tip: &str, selected: bool) -> Response {
     let size = theme::ICON_BTN;
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), tip));
@@ -203,7 +241,7 @@ pub fn icon_btn_selected(ui: &mut Ui, kind: IconKind, tip: &str, selected: bool)
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    resp.on_hover_text(tip)
+    resp
 }
 
 pub fn labeled_ghost_btn(ui: &mut Ui, kind: IconKind, label: &str) -> Response {
@@ -255,8 +293,13 @@ pub enum IconKind {
     Paperclip,
     Send,
     Logs,
+    Usage,
     Copy,
+    Branch,
     Trash,
+    Pin,
+    More,
+    Archive,
     Sun,
     Moon,
     Search,
@@ -302,8 +345,13 @@ impl IconKind {
             Paperclip => include_str!("../../assets/lucide/paperclip.svg"),
             Send => include_str!("../../assets/lucide/arrow-up.svg"),
             Logs => include_str!("../../assets/lucide/list.svg"),
+            Usage => r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v17a1 1 0 0 0 1 1h17M8 16v-3m5 3V8m5 8V5"/></svg>"#,
             Copy => include_str!("../../assets/lucide/copy.svg"),
+            Branch => include_str!("../../assets/chat-fork.svg"),
             Trash => include_str!("../../assets/lucide/trash-2.svg"),
+            Pin => include_str!("../../assets/lucide/pin.svg"),
+            More => include_str!("../../assets/lucide/ellipsis.svg"),
+            Archive => include_str!("../../assets/lucide/archive.svg"),
             Sun => include_str!("../../assets/lucide/sun.svg"),
             Moon => include_str!("../../assets/lucide/moon.svg"),
             Search => include_str!("../../assets/lucide/search.svg"),

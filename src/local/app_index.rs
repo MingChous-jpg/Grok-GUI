@@ -31,6 +31,8 @@ pub struct AppSessionRecord {
     pub cwd: String,
     pub model: String,
     pub archived: bool,
+    pub pinned: bool,
+    pub title_owned: bool,
     #[serde(default)]
     pub archived_at: Option<String>,
     #[serde(default)]
@@ -53,6 +55,8 @@ impl Default for AppSessionRecord {
             cwd: String::new(),
             model: String::new(),
             archived: false,
+            pinned: false,
+            title_owned: false,
             archived_at: None,
             created_at: None,
             updated_at: None,
@@ -164,8 +168,13 @@ impl AppSessionRecord {
             title: if self.title.trim().is_empty() {
                 crate::i18n::t().untitled_paren.into()
             } else {
-                self.title.clone()
+                if self.title_owned {
+                    self.title.clone()
+                } else {
+                    visible_legacy_title(&self.title)
+                }
             },
+            pinned: self.pinned,
             cwd: self.cwd.clone(),
             model: self.model.clone(),
             created_at: self.created_at.as_deref().and_then(parse_rfc3339),
@@ -184,6 +193,8 @@ impl AppSessionRecord {
             cwd: s.cwd.clone(),
             model: s.model.clone(),
             archived: false,
+            pinned: false,
+            title_owned: false,
             archived_at: None,
             created_at: s
                 .created_at
@@ -194,6 +205,97 @@ impl AppSessionRecord {
             origin,
             session_path: Some(s.path.display().to_string()),
         }
+    }
+}
+
+impl AppSessionRecord {
+    fn rename(&mut self, title: &str) {
+        self.title = title.to_owned();
+        self.title_owned = true;
+    }
+
+    fn set_archived(&mut self, archived: bool) {
+        self.archived = archived;
+        self.archived_at = archived.then(|| Utc::now().to_rfc3339());
+    }
+
+    fn update_title_from_cli(&mut self, title: &str) {
+        if !self.title_owned && !title.is_empty() && title != crate::i18n::t().untitled_paren {
+            self.title = title.to_owned();
+        }
+    }
+}
+
+pub fn title_from_composer(text: &str, attachment: Option<&str>) -> Option<String> {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let title = if text.is_empty() {
+        let label = attachment?
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|label| !label.is_empty())?;
+        format!("{} · {label}", crate::ui::desktop::tr("Attachment", "附件"))
+    } else {
+        text
+    };
+    Some(title.chars().take(48).collect())
+}
+
+/// Older ACP summaries flattened image paths into the generated title.
+fn visible_legacy_title(title: &str) -> String {
+    for (offset, _) in title
+        .char_indices()
+        .filter(|(offset, _)| *offset == 0 || title[..*offset].ends_with(char::is_whitespace))
+    {
+        let rest = &title[offset..];
+        let Some(after_marker) = rest
+            .strip_prefix('图')
+            .or_else(|| rest.strip_prefix("Image"))
+        else {
+            continue;
+        };
+        let digits = after_marker.trim_start();
+        let after_number = digits.trim_start_matches(|ch: char| ch.is_ascii_digit());
+        if digits.len() == after_number.len() {
+            continue;
+        }
+        let Some(path) = after_number.trim_start().strip_prefix([':', '：']) else {
+            continue;
+        };
+        let path = path
+            .trim()
+            .trim_start_matches('@')
+            .trim_start_matches(['"', '\'']);
+        let bytes = path.as_bytes();
+        let absolute = path.starts_with('/')
+            || path.starts_with("\\\\")
+            || matches!(bytes, [c, b':', b'\\' | b'/', ..] if c.is_ascii_alphabetic());
+        if absolute {
+            let caption = title[..offset].trim();
+            return if caption.is_empty() {
+                crate::ui::desktop::tr("Attachment · Image", "附件 · 图片").into()
+            } else {
+                caption.into()
+            };
+        }
+    }
+    title.to_owned()
+}
+
+impl IndexFile {
+    fn record_mut(&mut self, id: &str) -> Result<&mut AppSessionRecord> {
+        self.sessions
+            .iter_mut()
+            .find(|record| record.id == id)
+            .with_context(|| crate::i18n::t().not_in_app_index)
+    }
+
+    fn remove(&mut self, id: &str) -> Result<AppSessionRecord> {
+        let pos = self
+            .sessions
+            .iter()
+            .position(|record| record.id == id)
+            .with_context(|| crate::i18n::t().not_in_app_index)?;
+        Ok(self.sessions.remove(pos))
     }
 }
 
@@ -253,7 +355,9 @@ pub fn upsert_record(mut rec: AppSessionRecord, force_active: bool) -> Result<()
         } else {
             existing.archived_at.clone()
         };
-        if rec.title.is_empty() {
+        rec.pinned = existing.pinned;
+        if rec.title.is_empty() || existing.title_owned {
+            rec.title_owned = existing.title_owned;
             rec.title = existing.title.clone();
         }
         if rec.cwd.is_empty() {
@@ -307,6 +411,7 @@ pub fn touch_session(
                     || r.title.starts_with(crate::i18n::t().new_session_title))
             {
                 r.title = t.chars().take(48).collect();
+                r.title_owned = true;
             }
         }
         if let Some(c) = cwd {
@@ -336,6 +441,8 @@ pub fn touch_session(
                 cwd: cwd.unwrap_or("").to_string(),
                 model: model.unwrap_or("").to_string(),
                 archived: false,
+                pinned: false,
+                title_owned: title_hint.is_some_and(|title| !title.trim().is_empty()),
                 archived_at: None,
                 created_at: Some(now.clone()),
                 updated_at: Some(now),
@@ -355,42 +462,35 @@ pub fn rename_in_index(id: &str, new_title: &str) -> Result<()> {
         bail!("{}", crate::i18n::t().title_empty);
     }
     let mut file = load_file();
-    let Some(r) = file.sessions.iter_mut().find(|r| r.id == id) else {
-        bail!("{}", crate::i18n::t().not_in_app_index);
-    };
-    r.title = title.to_string();
-    r.updated_at = Some(Utc::now().to_rfc3339());
+    let r = file.record_mut(id)?;
+    r.rename(title);
+    save_file(&file)
+}
+
+pub fn set_session_pinned(id: &str, pinned: bool) -> Result<()> {
+    let mut file = load_file();
+    file.record_mut(id)?.pinned = pinned;
     save_file(&file)
 }
 
 pub fn archive_session(id: &str) -> Result<()> {
     let mut file = load_file();
-    let Some(r) = file.sessions.iter_mut().find(|r| r.id == id) else {
-        bail!("{}", crate::i18n::t().not_in_app_index);
-    };
-    r.archived = true;
-    r.archived_at = Some(Utc::now().to_rfc3339());
+    let r = file.record_mut(id)?;
+    r.set_archived(true);
     save_file(&file)
 }
 
 pub fn restore_session(id: &str) -> Result<()> {
     let mut file = load_file();
-    let Some(r) = file.sessions.iter_mut().find(|r| r.id == id) else {
-        bail!("{}", crate::i18n::t().not_in_app_index);
-    };
-    r.archived = false;
-    r.archived_at = None;
-    r.updated_at = Some(Utc::now().to_rfc3339());
+    let r = file.record_mut(id)?;
+    r.set_archived(false);
     save_file(&file)
 }
 
 /// Remove from App index. Optionally delete the on-disk CLI session directory.
 pub fn delete_from_app(id: &str, delete_disk: bool) -> Result<()> {
     let mut file = load_file();
-    let Some(pos) = file.sessions.iter().position(|r| r.id == id) else {
-        bail!("{}", crate::i18n::t().not_in_app_index);
-    };
-    let rec = file.sessions.remove(pos);
+    let rec = file.remove(id)?;
     save_file(&file)?;
     if delete_disk {
         if let Some(dir) = resolve_session_dir(&rec) {
@@ -449,9 +549,7 @@ pub fn sync_record_from_disk(id: &str) -> Result<()> {
     }
     let text = std::fs::read_to_string(&summary)?;
     if let Some(local) = parse_summary_json(&text, &summary, &dir) {
-        if !local.title.is_empty() && local.title != crate::i18n::t().untitled_paren {
-            r.title = local.title;
-        }
+        r.update_title_from_cli(&local.title);
         if !local.cwd.is_empty() {
             r.cwd = local.cwd;
         }
@@ -474,6 +572,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn keeps_visible_titles_and_removes_legacy_image_paths() {
+        assert_eq!(
+            visible_legacy_title(r"请检查附件。 图1: F:\Temp\grok-a.png (640×480)"),
+            "请检查附件。"
+        );
+        assert_eq!(
+            visible_legacy_title("Show Image 2: an example"),
+            "Show Image 2: an example"
+        );
+        assert_eq!(
+            title_from_composer("  explain   this  ", Some("a.png")).as_deref(),
+            Some("explain this")
+        );
+        let attachment = title_from_composer("", Some(r"F:\Temp\release-notes.txt")).unwrap();
+        assert!(attachment.ends_with(" · release-notes.txt") && !attachment.contains("Temp"));
+        let mut record = AppSessionRecord::default();
+        record.rename("First user title");
+        record.update_title_from_cli(r"First user title 图1: F:\Temp\grok-a.png");
+        assert_eq!(record.title, "First user title");
+    }
+
+    #[test]
+    fn pin_archive_rename_and_delete_survive_index_roundtrip() {
+        let mut file = IndexFile::default();
+        file.sessions.push(AppSessionRecord {
+            id: "a".into(),
+            ..Default::default()
+        });
+        let record = file.record_mut("a").unwrap();
+        record.pinned = true;
+        record.rename("Updated");
+        record.set_archived(true);
+        let mut file: IndexFile =
+            serde_json::from_str(&serde_json::to_string(&file).unwrap()).unwrap();
+        let record = file.record_mut("a").unwrap();
+        assert!(record.pinned && record.archived && record.archived_at.is_some());
+        assert_eq!(record.title, "Updated");
+        record.set_archived(false);
+        assert!(record.pinned && !record.archived && record.archived_at.is_none());
+        file.remove("a").unwrap();
+        assert!(file.record_mut("a").is_err());
+    }
+
+    #[test]
     fn record_roundtrip_fields() {
         let rec = AppSessionRecord {
             id: "abc".into(),
@@ -481,6 +623,8 @@ mod tests {
             cwd: r"D:\proj".into(),
             model: "grok-4.5".into(),
             archived: false,
+            pinned: false,
+            title_owned: false,
             archived_at: None,
             created_at: Some("2026-01-01T00:00:00Z".into()),
             updated_at: Some("2026-01-02T00:00:00Z".into()),

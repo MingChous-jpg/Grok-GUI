@@ -223,6 +223,20 @@ pub fn row(
     danger: bool,
     enabled: bool,
 ) -> Response {
+    row_with_trailing(ui, label, icon, selected, danger, enabled, selected, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn row_with_trailing(
+    ui: &mut Ui,
+    label: &str,
+    icon: Option<IconKind>,
+    selected: bool,
+    danger: bool,
+    enabled: bool,
+    check: bool,
+    keycap: Option<&str>,
+) -> Response {
     let sense = if enabled {
         Sense::click()
     } else {
@@ -279,16 +293,23 @@ pub fn row(
         );
         x += 23.0;
     }
-    if selected {
+    let mut right = rect.right() - 10.0;
+    if check {
         icons::paint_in(
             ui,
             IconKind::Check,
             Rect::from_center_size(pos2(rect.right() - 17.0, rect.center().y), vec2(14.0, 14.0)),
             color,
         );
+        right -= 20.0;
+    }
+    if let Some(keycap) = keycap {
+        right = super::desktop::right_aligned_keycap(ui, pos2(right, rect.center().y), keycap)
+            .left()
+            - 7.0;
     }
     let font = FontId::proportional(12.5);
-    let max_width = (rect.right() - x - if selected { 30.0 } else { 10.0 }).max(1.0);
+    let max_width = (right - x).max(1.0);
     let shown = super::widgets::elide_text(ui, label, font.clone(), max_width);
     ui.painter().text(
         pos2(x, rect.center().y),

@@ -3,7 +3,7 @@
 ; CI and build-setup.ps1 pass the version from the release or Cargo.toml.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.2"
+  #define MyAppVersion "0.3.0"
 #endif
 
 #define MyAppName "Grok GUI"

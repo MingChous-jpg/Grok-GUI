@@ -96,14 +96,17 @@ impl GrokApp {
 
     pub(super) fn desktop_shortcuts(&mut self, ctx: &egui::Context, compact: bool) {
         let modal = self.rename_draft.is_some()
+            || self.edit_message.is_some()
             || self.show_archive_panel
             || self.show_import_panel
             || self.image_preview.is_some()
             || self.image_generation_open
             || self.share_open
             || self.update.modal_open
-            || self.pending_user_question.is_some()
-            || self.store.pending_permission().is_some();
+            || (self.workspace == Workspace::Chat
+                && self.background_turn.is_none()
+                && (self.pending_user_question.is_some()
+                    || self.store.pending_permission().is_some()));
         if modal {
             return;
         }
@@ -124,7 +127,9 @@ impl GrokApp {
                 if ctx.memory(|m| m.is_popup_open(quick_search::Search::id())) {
                     ctx.memory_mut(|m| m.close_popup());
                 } else {
+                    self.file_completion.dismiss();
                     self.quick_search.open(ctx);
+                    self.archived_sessions = list_archived_sessions();
                 }
             }
             Action::NewChat => {
@@ -132,6 +137,7 @@ impl GrokApp {
                 self.begin_new_chat();
             }
             Action::Sidebar => self.toggle_sidebar(ctx, compact),
+            Action::Usage => self.open_usage(ctx),
             Action::Logs => {
                 if self.workspace == Workspace::Logs {
                     self.return_to_chat(ctx);
@@ -171,6 +177,8 @@ impl GrokApp {
             Action::Escape => {
                 if ctx.memory(|m| m.any_popup_open()) {
                     ctx.memory_mut(|m| m.close_popup());
+                } else if self.workspace == Workspace::Chat && self.file_completion.is_active() {
+                    self.file_completion.dismiss();
                 } else if compact && self.compact_sidebar_open {
                     self.compact_sidebar_open = false;
                 } else if self.workspace == Workspace::Chat
@@ -178,16 +186,23 @@ impl GrokApp {
                 {
                     self.input.clear();
                     self.slash_selected = 0;
-                } else if self.store.busy() {
-                    self.cancel_prompt(ctx);
                 } else if self.workspace != Workspace::Chat {
                     self.return_to_chat(ctx);
+                } else if self.visible_turn() {
+                    self.cancel_prompt(ctx);
                 }
             }
         }
     }
 
     pub(super) fn toggle_sidebar(&mut self, ctx: &egui::Context, compact: bool) {
+        if self
+            .rename_draft
+            .as_ref()
+            .is_some_and(|rename| !rename.header)
+        {
+            self.rename_draft = None;
+        }
         if compact && self.workspace == Workspace::Chat {
             self.compact_sidebar_open = !self.compact_sidebar_open;
             if self.compact_sidebar_open {
@@ -205,18 +220,16 @@ impl GrokApp {
     }
 
     pub(super) fn open_help(&mut self, ctx: &egui::Context) {
+        self.provider_editor.close();
+        self.rename_draft = None;
         ctx.memory_mut(|memory| memory.close_popup());
         self.workspace = Workspace::Help;
         self.compact_sidebar_open = false;
     }
 
     pub(super) fn select_draft_project(&mut self, path: String) {
-        if let Some(draft) = self.new_chat_draft.as_mut() {
-            draft.cwd.clone_from(&path);
-            if self.config.cwd != path {
-                self.config.cwd = path;
-                let _ = self.config.save();
-            }
+        if self.new_chat_draft.is_some() {
+            self.begin_new_chat_in(path);
         }
     }
 
@@ -289,23 +302,85 @@ impl GrokApp {
             .new_chat_draft
             .as_ref()
             .map_or(self.config.cwd.as_str(), |draft| draft.cwd.as_str());
+        let title_session = (workspace == Workspace::Chat)
+            .then(|| self.store.session_id())
+            .flatten()
+            .and_then(|sid| {
+                self.local_sessions
+                    .iter()
+                    .chain(&self.archived_sessions)
+                    .find(|session| session.id == sid)
+            });
         let title = match workspace {
             Workspace::Settings => labels.settings,
             Workspace::Logs => labels.runtime_logs,
+            Workspace::Usage => crate::ui::usage::title(),
             Workspace::Help => Action::Help.label(),
-            Workspace::Chat => self
-                .store
-                .session_id()
-                .and_then(|sid| self.local_sessions.iter().find(|session| session.id == sid))
-                .map(|session| session.title.trim())
-                .filter(|title| !title.is_empty())
-                .unwrap_or(labels.new_chat),
+            Workspace::Chat => {
+                title_session.map_or(labels.new_chat, |session| session.title.trim())
+            }
         };
         let title_font = egui::FontId::new(14.0, crate::ui::fonts::heading_family());
-        desktop::label(ui, title_rect, title, title_font, theme::TEXT());
+        let mut title_widget = false;
+        let mut rename_result = None;
+        if let Some(rename) = self
+            .rename_draft
+            .as_mut()
+            .filter(|rename| rename.header && workspace == Workspace::Chat)
+        {
+            let edit_rect = title_rect.shrink2(egui::vec2(0.0, 3.0));
+            if let Some(save) = crate::ui::session_rows::edit_title(
+                ui,
+                edit_rect,
+                egui::Id::new("header_rename"),
+                &mut rename.text,
+                &mut rename.focus,
+            ) {
+                rename_result = Some(save);
+            }
+            title_widget = true;
+        } else {
+            desktop::label(ui, title_rect, title, title_font.clone(), theme::TEXT());
+            if let Some(session) = title_session.filter(|_| title_width >= 32.0) {
+                let text_w = ui
+                    .painter()
+                    .layout_no_wrap(title.into(), title_font, theme::TEXT())
+                    .size()
+                    .x;
+                let clickable = egui::Rect::from_min_size(
+                    title_rect.min,
+                    egui::vec2((text_w + 8.0).min(title_width), title_rect.height()),
+                );
+                if ui
+                    .interact(
+                        clickable,
+                        egui::Id::new("rename_current_session"),
+                        egui::Sense::click(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(labels.rename_session)
+                    .clicked()
+                {
+                    self.rename_draft = Some(super::conversations::RenameDraft::new(session, true));
+                }
+                let gap = egui::Rect::from_min_max(
+                    clickable.right_top(),
+                    egui::pos2(search.left() - 3.0, bar.bottom()),
+                );
+                desktop::drag(ui, gap, "header_title_gap");
+                title_widget = true;
+            }
+        }
         let left_drag = egui::Rect::from_min_max(
             bar.min + egui::vec2(0.0, 4.0),
-            search.left_bottom() + egui::vec2(-3.0, 3.0),
+            egui::pos2(
+                if title_widget {
+                    title_rect.left()
+                } else {
+                    search.left() - 3.0
+                },
+                bar.bottom(),
+            ),
         );
         desktop::drag(ui, left_drag, "header_left_drag");
         let right_drag = egui::Rect::from_min_max(
@@ -353,9 +428,45 @@ impl GrokApp {
                 theme::TEXT_2(),
             );
         }
-        let target = self
-            .quick_search
-            .show(ui, &anchor, &self.local_sessions, cwd);
+        if anchor.clicked() && !dropdown::is_open(ui, id) {
+            self.file_completion.dismiss();
+            self.archived_sessions = list_archived_sessions();
+        }
+        let models = if anchor.clicked() || dropdown::is_open(ui, id) {
+            self.picker_models()
+        } else {
+            Vec::new()
+        };
+        let can_change_agent = !self.prompt_active();
+        let providers = if anchor.clicked() || dropdown::is_open(ui, id) {
+            self.provider_choices()
+        } else {
+            Vec::new()
+        };
+        let target = self.quick_search.show(
+            ui,
+            &anchor,
+            quick_search::Sources {
+                sessions: &self.local_sessions,
+                archived: &self.archived_sessions,
+
+                current_project: cwd,
+                models: &models,
+                providers: &providers,
+                provider: &self.providers.active,
+                model: &self.config.model,
+                effort: normalize_effort(&self.config.effort),
+                can_change_agent,
+                can_connect: can_change_agent
+                    && !self.store.is_connecting()
+                    && !self.pending_connect,
+                can_disconnect: can_change_agent && self.store.is_connected(),
+                can_export: self.can_export_markdown(),
+            },
+        );
+        if let Some(save) = rename_result {
+            self.finish_rename(save);
+        }
         self.ui_process_dropdown(ui, state, status, color, (!dot_only).then_some(status_text));
         if desktop::window_controls(ui, controls) {
             if self.config.close_to_tray && self.config.show_tray {
@@ -374,10 +485,35 @@ impl GrokApp {
                 quick_search::Target::Action(Action::Help) => self.open_help(&ctx),
                 quick_search::Target::Action(action) => self.desktop_action(&ctx, compact, action),
                 quick_search::Target::Theme => self.toggle_theme(&ctx),
-                quick_search::Target::Session(index) => {
-                    if let Some(session) = self.local_sessions.get(index).cloned() {
-                        self.return_to_chat(&ctx);
+                quick_search::Target::Ambient => {
+                    self.config.ambient_light = !self.config.ambient_light;
+                    self.settings.ambient_light = self.config.ambient_light;
+                    let _ = self.config.save();
+                }
+                quick_search::Target::AddFiles => {
+                    self.return_to_chat(&ctx);
+                    self.pick_context_files();
+                }
+                quick_search::Target::ExportMarkdown => self.export_markdown(&ctx),
+                quick_search::Target::Connect => self.connect_agent(&ctx),
+                quick_search::Target::Disconnect => self.disconnect_agent(),
+                quick_search::Target::Provider(id) => self.switch_provider(&ctx, &id),
+                quick_search::Target::Model(model) => {
+                    self.update_agent_selection(&ctx, Some(model), None)
+                }
+                quick_search::Target::Effort(effort) => {
+                    self.update_agent_selection(&ctx, None, Some(effort))
+                }
+                quick_search::Target::Session(id) => {
+                    if let Some(session) = self
+                        .local_sessions
+                        .iter()
+                        .chain(&self.archived_sessions)
+                        .find(|session| session.id == id)
+                        .cloned()
+                    {
                         self.open_local_session(&session, &ctx);
+                        self.return_to_chat(&ctx);
                     }
                 }
                 quick_search::Target::Project(path) => {

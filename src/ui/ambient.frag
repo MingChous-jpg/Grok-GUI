@@ -63,7 +63,8 @@ float water_ridge(vec2 p, vec2 orbit, vec2 seed) {
 
     // The distance gap stays continuous where the second-nearest feature changes.
     float distance_gap = sqrt(second) - sqrt(first);
-    return 1.0 - smoothstep(0.025, 0.29, distance_gap);
+    const float ridge_width = 0.45;
+    return 1.0 - smoothstep(0.025 * ridge_width, 0.29 * ridge_width, distance_gap);
 }
 
 vec4 shallow_water(vec2 p, vec2 orbit, float envelope, float r) {

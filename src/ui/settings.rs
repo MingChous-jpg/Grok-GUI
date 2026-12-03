@@ -19,6 +19,7 @@ use egui::{
 pub enum SettingsTab {
     Appearance,
     Agent,
+    Providers,
     Cli,
     Skills,
     Advanced,
@@ -31,6 +32,7 @@ impl SettingsTab {
         match self {
             Self::Appearance => s.tab_appearance,
             Self::Agent => s.tab_agent,
+            Self::Providers => super::desktop::tr("Agent / API providers", "Agent / API 供应商"),
             Self::Cli => s.tab_cli,
             Self::Skills => s.tab_skills,
             Self::Advanced => s.tab_advanced,
@@ -43,6 +45,7 @@ impl SettingsTab {
         match self {
             Self::Appearance => s.tab_appearance_desc,
             Self::Agent => s.tab_agent_desc,
+            Self::Providers => super::desktop::tr("Endpoints, models and pricing", "端点、模型与计费"),
             Self::Cli => s.tab_cli_desc,
             Self::Skills => s.tab_skills_desc,
             Self::Advanced => s.tab_advanced_desc,
@@ -54,6 +57,7 @@ impl SettingsTab {
         match self {
             Self::Appearance => IconKind::Palette,
             Self::Agent => IconKind::Code,
+            Self::Providers => IconKind::Sliders,
             Self::Cli => IconKind::Terminal,
             Self::Skills => IconKind::Puzzle,
             Self::Advanced => IconKind::Sliders,
@@ -61,10 +65,11 @@ impl SettingsTab {
         }
     }
 
-    pub fn all() -> [Self; 6] {
+    pub fn all() -> [Self; 7] {
         [
             Self::Appearance,
             Self::Agent,
+            Self::Providers,
             Self::Cli,
             Self::Skills,
             Self::Advanced,
@@ -344,6 +349,7 @@ pub fn draw_settings(
                         match tab {
                             SettingsTab::Appearance => tab_appearance(ui, state, &mut actions),
                             SettingsTab::Agent => tab_agent(ui, state, &mut actions),
+                            SettingsTab::Providers => {}
                             SettingsTab::Cli => tab_cli(ui, state, &mut actions),
                             SettingsTab::Skills => tab_skills(ui, state),
                             SettingsTab::Advanced => {

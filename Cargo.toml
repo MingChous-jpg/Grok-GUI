@@ -1,6 +1,6 @@
 [package]
 name = "grok_app"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2021"
 build = "build.rs"
 description = "Grok GUI — unofficial native GUI over the official Grok Build CLI (ACP)"
@@ -38,6 +38,7 @@ parking_lot = "0.12"
 which = "7"
 toml = "0.8"
 toml_edit = "0.22"
+url = "2"
 # arboard is pulled in by eframe/egui-winit for text paste only.
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
@@ -53,6 +54,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_Security_Cryptography",
     "Win32_System_DataExchange",
     "Win32_System_Memory",
     "Win32_System_LibraryLoader",

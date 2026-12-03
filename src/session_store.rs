@@ -144,6 +144,10 @@ impl SessionStore {
         self.session_id.clone()
     }
 
+    pub fn replace_view_session(&mut self, id: Option<String>) -> Option<String> {
+        std::mem::replace(&mut self.session_id, id)
+    }
+
     pub fn set_session_id(&mut self, id: Option<String>) {
         // A brand-new draft starts its first turn before ACP returns
         // `session/new`. Bind that late-created id to the already-running turn

@@ -92,6 +92,7 @@ pub enum AgentEvent {
         kind: String,
         status: String,
         raw_input: Option<Value>,
+        output: Option<String>,
     },
     ToolCallUpdate {
         id: String,
@@ -113,6 +114,7 @@ pub enum AgentEvent {
         /// Generation captured at send — ignore if a newer turn already started.
         turn_gen: u64,
     },
+    RequestRecorded(crate::usage::Request),
     /// Grok / ACP notify that the prompt turn ended (may arrive without waiting
     /// for the session/prompt JSON-RPC response to be matched).
     TurnCompleted {
@@ -209,7 +211,7 @@ pub struct ModelCatalogEntry {
     pub default_effort: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlanEntry {
     pub content: String,
     pub priority: String,
@@ -234,23 +236,28 @@ pub enum ChatRole {
 }
 
 /// In-chat / composer image that can be thumbnailed and full-screen previewed.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatImage {
     pub id: String,
     pub label: String,
     pub width: u32,
     pub height: u32,
+    #[serde(default)]
+    pub path: Option<std::path::PathBuf>,
     /// RGBA8 pixels for egui texture (may be downscaled for memory).
+    #[serde(skip)]
     pub rgba: Vec<u8>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum TimelineItem {
     UserMessage {
         id: String,
         text: String,
         /// Attached images (pixels kept for UI preview).
         attachments: Vec<ChatImage>,
+        files: Vec<crate::file_context::FileContext>,
     },
     AssistantMessage {
         id: String,
@@ -267,6 +274,8 @@ pub enum TimelineItem {
         kind: String,
         status: String,
         detail: String,
+        #[serde(default)]
+        output: String,
     },
     Plan {
         id: String,

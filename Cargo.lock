@@ -1852,7 +1852,7 @@ dependencies = [
 
 [[package]]
 name = "grok_app"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1880,6 +1880,7 @@ dependencies = [
  "tracing-subscriber",
  "tray-icon",
  "ureq",
+ "url",
  "uuid",
  "which",
  "windows-sys 0.59.0",

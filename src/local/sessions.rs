@@ -19,6 +19,7 @@ pub struct LocalSession {
     pub created_at: Option<DateTime<Utc>>,
     pub updated_at: Option<DateTime<Utc>>,
     pub num_messages: u32,
+    pub pinned: bool,
     pub path: PathBuf,
     pub summary_path: PathBuf,
 }
@@ -140,6 +141,7 @@ pub fn parse_summary_json(
     let num_messages = s.num_chat_messages.or(s.num_messages).unwrap_or(0);
 
     Some(LocalSession {
+        pinned: false,
         id,
         title,
         cwd,
@@ -252,7 +254,11 @@ pub fn group_sessions_by_project(
     let mut groups: Vec<ProjectGroup> = map
         .into_iter()
         .map(|(key, mut sessions)| {
-            sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+            sessions.sort_by(|a, b| {
+                b.pinned
+                    .cmp(&a.pinned)
+                    .then_with(|| b.updated_at.cmp(&a.updated_at))
+            });
             let path_display = if key.is_empty() {
                 crate::i18n::t().unbound_cwd.into()
             } else {
@@ -280,8 +286,8 @@ pub fn group_sessions_by_project(
             (true, false) => std::cmp::Ordering::Less,
             (false, true) => std::cmp::Ordering::Greater,
             _ => {
-                let at = a.sessions.first().and_then(|s| s.updated_at);
-                let bt = b.sessions.first().and_then(|s| s.updated_at);
+                let at = a.sessions.iter().filter_map(|s| s.updated_at).max();
+                let bt = b.sessions.iter().filter_map(|s| s.updated_at).max();
                 bt.cmp(&at).then_with(|| a.name.cmp(&b.name))
             }
         }
@@ -314,11 +320,14 @@ pub fn parse_updates_jsonl(text: &str, max_items: usize) -> Vec<TimelineItem> {
 
     let flush_user = |items: &mut Vec<TimelineItem>, buf: &mut Option<String>| {
         if let Some(t) = buf.take() {
-            if !t.is_empty() {
+            let (visible, files) = crate::file_context::split_transcript(&t);
+            let (visible, attachments) = history_images(visible);
+            if !visible.is_empty() || !files.is_empty() || !attachments.is_empty() {
                 items.push(TimelineItem::UserMessage {
                     id: Uuid::new_v4().to_string(),
-                    text: t,
-                    attachments: Vec::new(),
+                    text: visible,
+                    attachments,
+                    files,
                 });
             }
         }
@@ -434,8 +443,14 @@ pub fn parse_updates_jsonl(text: &str, max_items: usize) -> Vec<TimelineItem> {
                     id,
                     title,
                     kind,
-                    status: "pending".into(),
+                    status: crate::acp::parse::normalize_tool_status(
+                        update
+                            .get("status")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("pending"),
+                    ),
                     detail,
+                    output: crate::acp::parse::extract_tool_content(&update).unwrap_or_default(),
                 });
             }
             "tool_call_update" => {
@@ -449,7 +464,7 @@ pub fn parse_updates_jsonl(text: &str, max_items: usize) -> Vec<TimelineItem> {
                 if let Some(TimelineItem::Tool {
                     status,
                     title,
-                    detail,
+                    output,
                     ..
                 }) = items
                     .iter_mut()
@@ -457,34 +472,31 @@ pub fn parse_updates_jsonl(text: &str, max_items: usize) -> Vec<TimelineItem> {
                     .find(|i| matches!(i, TimelineItem::Tool { id: tid, .. } if tid == id))
                 {
                     if let Some(st) = update.get("status").and_then(|x| x.as_str()) {
-                        *status = st.to_string();
+                        *status = crate::acp::parse::normalize_tool_status(st);
                     }
                     if let Some(tt) = update.get("title").and_then(|x| x.as_str()) {
                         if !tt.is_empty() {
                             *title = tt.to_string();
                         }
                     }
-                    // Append text content if present
-                    if let Some(arr) = update.get("content").and_then(|c| c.as_array()) {
-                        for item in arr {
-                            if let Some(t) = item.pointer("/content/text").and_then(|t| t.as_str())
-                            {
-                                if !t.is_empty() {
-                                    if !detail.is_empty() {
-                                        detail.push('\n');
-                                    }
-                                    detail.push_str(t);
-                                }
-                            }
-                        }
-                    }
+                    crate::acp::parse::append_tool_output(
+                        output,
+                        crate::acp::parse::extract_tool_content(&update),
+                    );
                 }
             }
             "plan" => {
                 flush_user(&mut items, &mut cur_user);
                 flush_thought(&mut items, &mut cur_thought);
                 flush_assistant(&mut items, &mut cur_assistant);
-                // ignore detailed plan in history for now — optional
+                for event in crate::acp::parse::session_update_to_events(&update) {
+                    if let crate::acp::AgentEvent::Plan { entries } = event {
+                        items.push(TimelineItem::Plan {
+                            id: Uuid::new_v4().to_string(),
+                            entries,
+                        });
+                    }
+                }
             }
             _ => {}
         }
@@ -494,10 +506,6 @@ pub fn parse_updates_jsonl(text: &str, max_items: usize) -> Vec<TimelineItem> {
     flush_thought(&mut items, &mut cur_thought);
     flush_assistant(&mut items, &mut cur_assistant);
 
-    // History UX: drop completed tool noise so user/assistant text stays visible.
-    // Keep failed tools; collapse long successful tool runs.
-    items = compact_history_tools(items);
-
     // Keep only last max_items for UI (recent conversation)
     if max_items > 0 && items.len() > max_items {
         items = items.split_off(items.len() - max_items);
@@ -505,80 +513,56 @@ pub fn parse_updates_jsonl(text: &str, max_items: usize) -> Vec<TimelineItem> {
     items
 }
 
-/// Collapse consecutive completed tools into a single status line; strip tool detail.
-fn compact_history_tools(items: Vec<TimelineItem>) -> Vec<TimelineItem> {
-    let mut out: Vec<TimelineItem> = Vec::with_capacity(items.len());
-    let mut pending_ok_tools: Vec<String> = Vec::new();
-
-    let flush_tools = |out: &mut Vec<TimelineItem>, titles: &mut Vec<String>| {
-        if titles.is_empty() {
-            return;
-        }
-        if titles.len() == 1 {
-            out.push(TimelineItem::Tool {
-                id: Uuid::new_v4().to_string(),
-                title: titles[0].clone(),
-                kind: String::new(),
-                status: "completed".into(),
-                detail: String::new(),
+/// Recover path captions written by the composer without exposing paths in prose.
+fn history_images(text: &str) -> (String, Vec<crate::acp::ChatImage>) {
+    let mut visible = String::new();
+    let mut images = Vec::new();
+    let mut rest = text;
+    while let Some((before, candidate)) = rest.split_once('图') {
+        visible.push_str(before);
+        rest = candidate;
+        let caption = candidate
+            .split_once(": ")
+            .filter(|(index, _)| {
+                !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit())
+            })
+            .and_then(|(_, value)| {
+                let (path, dimensions) = value.split_once(" (")?;
+                let (dimensions, tail) = dimensions.split_once(')')?;
+                let (width, height) = dimensions.split_once('×')?;
+                let path = PathBuf::from(path);
+                (path.is_absolute()
+                    && path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("png")))
+                .then_some((
+                    path,
+                    width.parse::<u32>().ok()?,
+                    height.parse::<u32>().ok()?,
+                    tail,
+                ))
             });
+        if let Some((path, width, height, tail)) = caption {
+            let label = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            images.push(crate::acp::ChatImage {
+                id: Uuid::new_v4().to_string(),
+                label,
+                path: Some(path),
+                width,
+                height,
+                rgba: Vec::new(),
+            });
+            rest = tail;
         } else {
-            out.push(TimelineItem::Status {
-                id: Uuid::new_v4().to_string(),
-                text: crate::i18n::tools_summary_line(titles.len(), &titles.join(" · ")),
-            });
-        }
-        titles.clear();
-    };
-
-    for item in items {
-        match item {
-            TimelineItem::Tool {
-                title,
-                status,
-                detail: _,
-                kind,
-                id,
-            } => {
-                let st = status.to_ascii_lowercase();
-                if st == "completed" || st == "success" {
-                    pending_ok_tools.push(if title.is_empty() {
-                        "tool".into()
-                    } else {
-                        title
-                    });
-                } else {
-                    flush_tools(&mut out, &mut pending_ok_tools);
-                    // Keep failed / pending tools but without huge detail
-                    out.push(TimelineItem::Tool {
-                        id,
-                        title,
-                        kind,
-                        status,
-                        detail: String::new(),
-                    });
-                }
-            }
-            other => {
-                flush_tools(&mut out, &mut pending_ok_tools);
-                // Cap thought text for history
-                match other {
-                    TimelineItem::Thought { id, text } => {
-                        let text = if text.chars().count() > 500 {
-                            let head: String = text.chars().take(500).collect();
-                            format!("{head}…")
-                        } else {
-                            text
-                        };
-                        out.push(TimelineItem::Thought { id, text });
-                    }
-                    x => out.push(x),
-                }
-            }
+            visible.push('图');
         }
     }
-    flush_tools(&mut out, &mut pending_ok_tools);
-    out
+    visible.push_str(rest);
+    (visible.trim().to_owned(), images)
 }
 
 fn extract_chunk_text(update: &serde_json::Value) -> String {

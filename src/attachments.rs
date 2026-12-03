@@ -98,6 +98,7 @@ impl PendingImage {
             label: self.summary_label(),
             width: w,
             height: h,
+            path: self.disk_path.clone(),
             rgba,
         }
     }
@@ -130,6 +131,23 @@ pub fn attachments_dir() -> Result<PathBuf> {
     let base = crate::config::AppConfig::config_dir()?;
     let day = chrono::Local::now().format("%Y%m%d").to_string();
     Ok(base.join("attachments").join(day))
+}
+
+/// Read Explorer file paths without interpreting unrelated clipboard text.
+pub fn clipboard_files() -> Result<Vec<PathBuf>, String> {
+    #[cfg(windows)]
+    {
+        use clipboard_win::{formats, is_format_avail, Clipboard, Getter};
+        if is_format_avail(formats::CF_HDROP) {
+            let _clipboard = Clipboard::new().map_err(|error| error.to_string())?;
+            let mut paths = Vec::new();
+            formats::FileList
+                .read_clipboard(&mut paths)
+                .map_err(|error| error.to_string())?;
+            return Ok(paths);
+        }
+    }
+    Ok(Vec::new())
 }
 
 /// Try to read an image from the system clipboard.

@@ -16,6 +16,13 @@ pub struct AcpClient {
     inner: Arc<ClientInner>,
 }
 
+pub(crate) struct PromptResult {
+    pub stop: String,
+    pub usage: Option<crate::usage::Tokens>,
+    pub models: Vec<(String, crate::usage::Tokens)>,
+    pub model: Option<String>,
+}
+
 struct ClientInner {
     next_id: AtomicU64,
     /// Async mutex so concurrent writers (UI cancel + fs response) never race
@@ -43,6 +50,7 @@ struct ClientInner {
     cancel_requested: AtomicBool,
     /// True while a session/prompt RPC is outstanding. Concurrent prompts corrupt turns.
     prompt_inflight: AtomicBool,
+    loading_history: AtomicBool,
 }
 
 impl AcpClient {
@@ -51,12 +59,23 @@ impl AcpClient {
         config: &AppConfig,
         event_tx: mpsc::UnboundedSender<AgentEvent>,
     ) -> Result<Self> {
+        Self::start_with_provider(config, event_tx, None).await
+    }
+
+    pub(crate) async fn start_with_provider(
+        config: &AppConfig,
+        event_tx: mpsc::UnboundedSender<AgentEvent>,
+        provider: Option<crate::providers::Runtime>,
+    ) -> Result<Self> {
         let binary = resolve_grok_binary(&config.grok_path)?;
         let _ = event_tx.send(AgentEvent::Log {
             message: format!("启动 agent: {}", binary.display()),
         });
 
         let mut args: Vec<String> = vec!["agent".into()];
+        if provider.is_some() {
+            args.push("--no-leader".into());
+        }
         if !config.model.trim().is_empty() {
             args.push("--model".into());
             args.push(config.model.trim().into());
@@ -82,6 +101,9 @@ impl AcpClient {
         });
 
         let mut cmd = Command::new(&binary);
+        if let Some(provider) = provider {
+            provider.apply(&mut cmd);
+        }
         cmd.args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -118,6 +140,7 @@ impl AcpClient {
             preferred_mode: Mutex::new(initial_mode.id().to_string()),
             cancel_requested: AtomicBool::new(false),
             prompt_inflight: AtomicBool::new(false),
+            loading_history: AtomicBool::new(false),
         });
 
         // stdout reader — do NOT emit AgentExited here (wait_child owns that),
@@ -319,7 +342,10 @@ impl AcpClient {
             "cwd": cwd,
             "mcpServers": []
         });
-        let result = self.request("session/load", params).await?;
+        self.inner.loading_history.store(true, Ordering::SeqCst);
+        let result = self.request("session/load", params).await;
+        self.inner.loading_history.store(false, Ordering::SeqCst);
+        let result = result?;
         let sid = result
             .get("sessionId")
             .and_then(|v| v.as_str())
@@ -402,11 +428,21 @@ impl AcpClient {
 
     pub async fn prompt_blocks(
         &self,
-        mut blocks: Vec<serde_json::Value>,
+        blocks: Vec<Value>,
         cwd: &str,
         history_bootstrap: Option<String>,
         target_session_id: Option<String>,
     ) -> Result<String> {
+        Ok(self.prompt_with_usage(blocks, cwd, history_bootstrap, target_session_id).await?.stop)
+    }
+
+    pub(crate) async fn prompt_with_usage(
+        &self,
+        mut blocks: Vec<serde_json::Value>,
+        cwd: &str,
+        history_bootstrap: Option<String>,
+        target_session_id: Option<String>,
+    ) -> Result<PromptResult> {
         if blocks.is_empty() {
             return Err(anyhow!("empty prompt"));
         }
@@ -467,7 +503,19 @@ impl AcpClient {
             .and_then(|v| v.as_str())
             .unwrap_or("end_turn")
             .to_string();
-        Ok(stop)
+        let stats = result.pointer("/_meta/usage").or_else(|| result.get("usage"));
+        let usage = stats.and_then(crate::usage::Tokens::reported)
+            .or_else(|| result.get("_meta").and_then(crate::usage::Tokens::reported));
+        let models = stats.and_then(|stats| stats.get("modelUsage")).and_then(Value::as_object)
+            .into_iter().flatten()
+            .filter_map(|(model, payload)| Some((model.clone(), crate::usage::Tokens::reported(payload)?)))
+            .collect();
+        let model = result.pointer("/_meta/modelId").and_then(Value::as_str).map(str::to_owned);
+        Ok(PromptResult { stop, usage, models, model })
+    }
+
+    pub(crate) fn was_cancelled(&self) -> bool {
+        self.inner.cancel_requested.load(Ordering::SeqCst)
     }
 
     /// Prompt with plain text only.
@@ -899,6 +947,26 @@ impl ClientInner {
                 .or_else(|| params.get("session_id"))
                 .and_then(|value| value.as_str());
             let current_session_id = self.session_id.lock().clone();
+            if self.loading_history.load(Ordering::SeqCst)
+                && matches!(
+                    params
+                        .pointer("/update/sessionUpdate")
+                        .and_then(Value::as_str),
+                    Some(
+                        "user_message_chunk"
+                            | "agent_message_chunk"
+                            | "agent_message"
+                            | "agent_thought_chunk"
+                            | "agent_thought"
+                            | "thought_chunk"
+                            | "tool_call"
+                            | "tool_call_update"
+                            | "plan"
+                    )
+                )
+            {
+                return Ok(());
+            }
             if !should_forward_session_update(&params, current_session_id.as_deref()) {
                 tracing::debug!(
                     "drop stale/replayed session update; event={update_session_id:?} current={current_session_id:?}"

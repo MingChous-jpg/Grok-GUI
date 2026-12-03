@@ -256,7 +256,7 @@ pub fn context_meter(ui: &mut Ui, used: u64, max: Option<u64>, tip: &str) -> Res
         None => "--".into(),
     };
 
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(36.0, 28.0), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(36.0, 28.0), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), tip));
 
     if ui.is_rect_visible(rect) {
@@ -286,7 +286,8 @@ pub fn context_meter(ui: &mut Ui, used: u64, max: Option<u64>, tip: &str) -> Res
             painter.rect_filled(filled, 3.0, fill_c);
         }
     }
-    resp.on_hover_text(tip)
+    icons::rail_tooltip(&resp, tip);
+    resp
 }
 
 fn format_tokens_short(n: u64) -> String {
@@ -414,111 +415,6 @@ pub fn elide_text(ui: &Ui, text: &str, font: egui::FontId, max_w: f32) -> String
     } else {
         chars[..lo].iter().collect::<String>() + "…"
     }
-}
-
-/// Session row — fixed height, single-line title + optional right status chip.
-/// Leading spinner when busy (works even if row is not selected).
-pub fn session_row(
-    ui: &mut Ui,
-    title: &str,
-    meta: Option<&str>,
-    selected: bool,
-    activity: SessionActivity,
-) -> Response {
-    let width = ui.available_width().max(40.0);
-    let height = theme::SESSION_ROW_H;
-    let busy = activity.is_active();
-    let (rect, resp) = ui.allocate_exact_size(
-        Vec2::new(width, height),
-        Sense::click().union(Sense::hover()),
-    );
-
-    let p = theme::t();
-    let bg = if selected || busy {
-        p.selected
-    } else if resp.hovered() {
-        p.hover
-    } else {
-        Color32::TRANSPARENT
-    };
-
-    if ui.is_rect_visible(rect) {
-        if bg != Color32::TRANSPARENT {
-            ui.painter().rect_filled(rect, 8.0, bg);
-        }
-
-        // Leading status
-        let lead_c = egui::pos2(rect.left() + 14.0, rect.center().y);
-        let lead_rect = egui::Rect::from_center_size(lead_c, Vec2::splat(16.0));
-        match activity {
-            SessionActivity::Generating
-            | SessionActivity::Tool
-            | SessionActivity::Connecting
-            | SessionActivity::Permission => {
-                let mut child = ui.new_child(
-                    UiBuilder::new()
-                        .max_rect(lead_rect)
-                        .layout(Layout::centered_and_justified(egui::Direction::TopDown)),
-                );
-                let sp_color = if activity == SessionActivity::Permission {
-                    p.warning
-                } else {
-                    p.accent
-                };
-                child.add(egui::Spinner::new().size(12.0).color(sp_color));
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_millis(16));
-            }
-            SessionActivity::Current | SessionActivity::Idle => {}
-        }
-
-        // Right status badge (short, never wraps)
-        let badge = if busy { Some(activity.label()) } else { None };
-        let badge_w = if badge.is_some() { 48.0 } else { 0.0 };
-        let text_left = rect.left() + if busy { 28.0 } else { 10.0 };
-        let text_right = rect.right() - 8.0 - badge_w;
-        let max_w = (text_right - text_left).max(24.0);
-
-        let title_color = if selected || busy || resp.hovered() {
-            p.text
-        } else {
-            p.text_2
-        };
-        let font = egui::FontId::proportional(13.0);
-        let shown = elide_text(ui, title, font.clone(), max_w);
-        ui.painter().text(
-            egui::pos2(text_left, rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            shown,
-            font,
-            title_color,
-        );
-
-        if let Some(b) = badge {
-            let bc = match activity {
-                SessionActivity::Permission => p.warning,
-                _ => p.accent,
-            };
-            ui.painter().text(
-                egui::pos2(rect.right() - 8.0, rect.center().y),
-                egui::Align2::RIGHT_CENTER,
-                b,
-                egui::FontId::proportional(10.5),
-                bc,
-            );
-        }
-    }
-
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    let tip = match (meta, busy) {
-        (Some(m), true) if !m.is_empty() => format!("{title}\n{} · {m}", activity.label()),
-        (_, true) => format!("{title}\n{}", activity.label()),
-        (Some(m), false) if !m.is_empty() => format!("{title}\n{m}"),
-        _ => title.to_string(),
-    };
-    resp.on_hover_text(tip)
 }
 
 /// Project row — reference `.tree-l2`: folder + name, expand/collapse only (never selected).

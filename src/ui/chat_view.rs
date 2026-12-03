@@ -6,7 +6,7 @@
 //! - **Tools / thoughts**: muted one-line activity; no noisy chrome
 //! - Streaming markdown; tables use custom grid
 
-use super::icons;
+use super::icons::{self, IconKind};
 use super::theme;
 use crate::acp::{ChatImage, TimelineItem};
 use crate::attachments;
@@ -209,8 +209,14 @@ impl TimelineLayout {
 fn row_measure(item: &TimelineItem, display_assistant: Option<&str>, width: f32) -> (usize, f32) {
     let (bytes, base) = match item {
         TimelineItem::UserMessage {
-            text, attachments, ..
-        } => (text.len(), 57.0 + 125.0 * attachments.len().min(3) as f32),
+            text,
+            attachments,
+            files,
+            ..
+        } => (
+            text.len(),
+            57.0 + 125.0 * attachments.len().min(3) as f32 + 34.0 * files.len().div_ceil(2) as f32,
+        ),
         TimelineItem::AssistantMessage { text, .. } => {
             (display_assistant.unwrap_or(text).len(), 56.0)
         }
@@ -227,6 +233,13 @@ fn row_measure(item: &TimelineItem, display_assistant: Option<&str>, width: f32)
     )
 }
 
+#[derive(Clone, Copy)]
+pub enum MessageAction {
+    Edit,
+    Regenerate,
+    Fork,
+}
+
 pub fn render_timeline(
     ui: &mut Ui,
     items: &[TimelineItem],
@@ -240,6 +253,10 @@ pub fn render_timeline(
     open_assistant_id: Option<&str>,
     show_thoughts: bool,
     expand_tools: bool,
+    reduced_motion: bool,
+    can_retry: bool,
+    can_fork: bool,
+    mut on_action: impl FnMut(MessageAction, &str),
     // When false, only the last DEFAULT_VISIBLE_ITEMS are shown.
     show_all_history: &mut bool,
     identity: ChatIdentity<'_>,
@@ -318,15 +335,43 @@ pub fn render_timeline(
 
     layout.prepare(ui, w, expand_tools, items.len());
     let clip = ui.clip_rect().expand2(egui::vec2(0.0, 240.0));
-    for (vi, &idx) in visible.iter().enumerate() {
+    for group in super::tool_review::groups(items, visible) {
+        let idx = visible[group.start];
         let item = &items[idx];
-        // Chain continuity: tool/status rows share a left rail with neighbours
-        let prev_item = vi.checked_sub(1).map(|j| &items[visible[j]]);
-        let next_item = visible.get(vi + 1).map(|&j| &items[j]);
-        let prev_chain = prev_item.map(is_chain_item).unwrap_or(false);
-        let next_chain = next_item.map(is_chain_item).unwrap_or(false);
-        let in_chain = is_chain_item(item);
-
+        if matches!(item, TimelineItem::Tool { .. }) {
+            let height = layout.heights[idx]
+                .filter(|(size, _)| *size == group.len())
+                .map_or(37.0, |(_, height)| height);
+            let start = ui.next_widget_position();
+            if !clip.intersects(egui::Rect::from_min_size(start, Vec2::new(w, height))) {
+                ui.add_space(height);
+                continue;
+            }
+            ui.push_id(timeline_item_salt(item, idx), |ui| {
+                let indent = (theme::CHAT_AVATAR + 10.0).min(w * 0.15);
+                ui.horizontal_top(|ui| {
+                    ui.add_space(indent);
+                    ui.vertical(|ui| {
+                        let width = ui.available_width().max(100.0);
+                        ui.set_width(width);
+                        ui.set_max_width(width);
+                        super::tool_review::render_group(
+                            ui,
+                            items,
+                            &visible[group.clone()],
+                            expand_tools,
+                            reduced_motion,
+                        );
+                    });
+                });
+            });
+            ui.add_space(7.0);
+            layout.heights[idx] = Some((
+                group.len(),
+                (ui.next_widget_position().y - start.y).max(1.0),
+            ));
+            continue;
+        }
         let item_id = match item {
             TimelineItem::UserMessage { id, .. }
             | TimelineItem::AssistantMessage { id, .. }
@@ -371,10 +416,9 @@ pub fn render_timeline(
                 &mut on_image,
                 &mut resolve_tex,
                 asst_override,
-                expand_tools,
-                in_chain,
-                prev_chain,
-                next_chain,
+                can_retry,
+                can_fork,
+                &mut on_action,
                 identity,
             );
         });
@@ -399,22 +443,12 @@ pub fn render_timeline(
             TimelineItem::AssistantMessage { .. } => 14.0,
             TimelineItem::Plan { .. } => 10.0,
         };
-        // Tighter gap between consecutive chain items
-        let gap = if in_chain && next_chain { 1.5 } else { gap };
         ui.add_space(gap);
         layout.heights[idx] = Some((
             content_size,
             (ui.next_widget_position().y - start.y).max(1.0),
         ));
     }
-}
-
-/// Tool / status / thought sit on the activity chain (between user ↔ assistant).
-fn is_chain_item(item: &TimelineItem) -> bool {
-    matches!(
-        item,
-        TimelineItem::Tool { .. } | TimelineItem::Status { .. } | TimelineItem::Thought { .. }
-    )
 }
 
 fn timeline_item_salt(item: &TimelineItem, idx: usize) -> egui::Id {
@@ -614,10 +648,9 @@ fn render_item(
     on_image: &mut impl FnMut(ChatImage),
     resolve_tex: &mut impl FnMut(&ChatImage) -> Option<TextureHandle>,
     display_override: Option<&str>,
-    expand_tools: bool,
-    in_chain: bool,
-    prev_chain: bool,
-    next_chain: bool,
+    can_retry: bool,
+    can_fork: bool,
+    on_action: &mut impl FnMut(MessageAction, &str),
     identity: ChatIdentity<'_>,
 ) {
     let p = theme::t();
@@ -626,7 +659,11 @@ fn render_item(
 
     match item {
         TimelineItem::UserMessage {
-            text, attachments, ..
+            id,
+            text,
+            attachments,
+            files,
+            ..
         } => {
             // Right-hug layout: measure bubble width, spacer on the left.
             // (RTL + Align::Min used to dump short text like "行" to the far left.)
@@ -656,7 +693,13 @@ fn render_item(
                     .x
                 })
             };
-            let attach_w = if attachments.is_empty() { 0.0 } else { 148.0 };
+            let attach_w = if !files.is_empty() {
+                260.0
+            } else if attachments.is_empty() {
+                0.0
+            } else {
+                148.0
+            };
             let inner_width = text_w.max(attach_w).min(bubble_max - pad_x).max(1.0);
             let bubble_w = inner_width + pad_x;
             let row_w = bubble_w + gap + avatar_sz;
@@ -676,33 +719,48 @@ fn render_item(
                         se: 14,
                     })
                     .show(ui, |ui| {
-                        ui.set_width(inner_width);
-                        if !attachments.is_empty() {
-                            ui.horizontal_wrapped(|ui| {
-                                for img in attachments {
-                                    ui.push_id(&img.id, |ui| {
-                                        render_chat_image(
-                                            ui,
-                                            img,
-                                            140.0_f32.min(inner_width),
-                                            on_image,
-                                            resolve_tex,
-                                        );
-                                    });
+                        ui.vertical(|ui| {
+                            ui.set_width(inner_width);
+                            if !attachments.is_empty() {
+                                ui.horizontal_wrapped(|ui| {
+                                    for img in attachments {
+                                        ui.push_id(&img.id, |ui| {
+                                            render_chat_image(
+                                                ui,
+                                                img,
+                                                140.0_f32.min(inner_width),
+                                                on_image,
+                                                resolve_tex,
+                                            );
+                                        });
+                                        ui.add_space(4.0);
+                                    }
+                                });
+                                if !text.is_empty() {
                                     ui.add_space(4.0);
                                 }
-                            });
-                            if !text.is_empty() {
-                                ui.add_space(4.0);
                             }
-                        }
-                        if !text.is_empty() {
-                            ui.add(
-                                egui::Label::new(RichText::new(text).size(14.0).color(on_bubble))
+                            if !files.is_empty() {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                                    for file in files {
+                                        super::file_context::chip(ui, file, false);
+                                    }
+                                });
+                                if !text.is_empty() {
+                                    ui.add_space(4.0);
+                                }
+                            }
+                            if !text.is_empty() {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(text).size(14.0).color(on_bubble),
+                                    )
                                     .wrap()
                                     .selectable(true),
-                            );
-                        }
+                                );
+                            }
+                        });
                     });
                 ui.add_space(gap);
                 ui.scope(|ui| {
@@ -711,10 +769,35 @@ fn render_item(
                 .response
                 .on_hover_text(identity.user_name);
             });
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    ui.add_space(avatar_sz + gap);
+                    copy_message_button(ui, text);
+                    if message_action_icon(
+                        ui,
+                        IconKind::Branch,
+                        super::desktop::tr("Fork from here", "从此处分叉"),
+                        can_fork,
+                    ) {
+                        on_action(MessageAction::Fork, id);
+                    }
+                    if message_action_icon(
+                        ui,
+                        IconKind::Compose,
+                        super::desktop::tr("Edit and resend", "编辑重发"),
+                        can_retry,
+                    ) {
+                        on_action(MessageAction::Edit, id);
+                    }
+                });
+            });
         }
 
         TimelineItem::AssistantMessage {
-            text, streaming, ..
+            id,
+            text,
+            streaming,
         } => {
             let shown = match display_override {
                 Some(d) if !d.is_empty() => {
@@ -772,12 +855,23 @@ fn render_item(
                     if !text.is_empty() && !*streaming {
                         ui.add_space(5.0);
                         ui.horizontal(|ui| {
-                            if message_action_btn(ui, crate::i18n::t().copy).clicked() {
-                                let ok = attachments::set_clipboard_text(text);
-                                ui.ctx().copy_text(text.clone());
-                                if !ok {
-                                    ui.ctx().copy_text(text.clone());
-                                }
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            copy_message_button(ui, text);
+                            if message_action_icon(
+                                ui,
+                                IconKind::Refresh,
+                                super::desktop::tr("Regenerate", "重新生成"),
+                                can_retry,
+                            ) {
+                                on_action(MessageAction::Regenerate, id);
+                            }
+                            if message_action_icon(
+                                ui,
+                                IconKind::Branch,
+                                super::desktop::tr("Fork from here", "从此处分叉"),
+                                can_fork,
+                            ) {
+                                on_action(MessageAction::Fork, id);
                             }
                         });
                     }
@@ -810,92 +904,7 @@ fn render_item(
             });
         }
 
-        TimelineItem::Tool {
-            id,
-            title,
-            kind,
-            status,
-            detail,
-            ..
-        } => {
-            let st = status.to_ascii_lowercase();
-            let running = matches!(st.as_str(), "in_progress" | "running" | "pending");
-            let failed = matches!(st.as_str(), "failed" | "error");
-            let cancelled = matches!(st.as_str(), "cancelled" | "canceled");
-            let _ = kind;
-            let label = title.clone();
-            let s = crate::i18n::t();
-            let (st_label, color) = if running {
-                (s.tool_running, p.warning)
-            } else if failed {
-                (s.tool_failed, p.danger)
-            } else if cancelled {
-                (s.tool_cancelled, p.text_3)
-            } else {
-                (s.tool_done, p.success)
-            };
-
-            // Flat activity line — no nested frames fighting the rail
-            with_chain_rail(
-                ui,
-                col_w,
-                in_chain,
-                prev_chain,
-                next_chain,
-                if running {
-                    color
-                } else if failed {
-                    p.danger
-                } else {
-                    p.border
-                },
-                |ui| {
-                    let show_detail =
-                        !detail.trim().is_empty() && (expand_tools || failed || running);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        if running {
-                            ui.add(egui::Spinner::new().size(11.0).color(color));
-                        } else if failed {
-                            ui.label(RichText::new("x").size(12.0).strong().color(color));
-                        } else {
-                            ui.label(RichText::new("·").size(14.0).color(p.text_3));
-                        }
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&label)
-                                    .size(12.5)
-                                    .monospace()
-                                    .color(if running || failed { p.text } else { p.text_3 }),
-                            )
-                            .truncate(),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(RichText::new(st_label).size(11.0).color(color));
-                        });
-                    });
-                    if show_detail {
-                        ui.add_space(2.0);
-                        egui::CollapsingHeader::new(
-                            RichText::new(crate::i18n::t().detail)
-                                .size(11.0)
-                                .color(p.text_3),
-                        )
-                        .id_salt(("tool_d", id.as_str()))
-                        .default_open(failed)
-                        .show(ui, |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(detail).size(11.0).monospace().color(p.text_2),
-                                )
-                                .wrap()
-                                .selectable(true),
-                            );
-                        });
-                    }
-                },
-            );
-        }
+        TimelineItem::Tool { .. } => {}
 
         TimelineItem::Plan { entries, .. } => {
             let done = entries.iter().filter(|e| e.status == "completed").count();
@@ -996,7 +1005,14 @@ fn render_assistant_markdown(ui: &mut Ui, md_cache: &mut CommonMarkCache, src: &
             }
             MdChunk::Code { lang, code } => {
                 ui.add_space(6.0);
-                render_md_code_block(ui, lang.as_deref(), code, max_w);
+                if lang.as_deref().is_some_and(|lang| {
+                    lang.eq_ignore_ascii_case("diff") || lang.eq_ignore_ascii_case("patch")
+                }) && !code.is_empty()
+                {
+                    super::tool_review::render_diff(ui, code, None, max_w);
+                } else {
+                    render_md_code_block(ui, lang.as_deref(), code, max_w);
+                }
                 ui.add_space(8.0);
             }
         });
@@ -1031,7 +1047,7 @@ fn split_md_chunks(src: &str) -> Vec<MdChunk> {
     let mut i = 0;
     while i < lines.len() {
         // Fenced code takes priority over tables (pipes inside fences are code).
-        if let Some(lang) = fence_open_lang(lines[i]) {
+        if let Some((marker, length, lang)) = fence_open(lines[i]) {
             if !prose.is_empty() {
                 out.push(MdChunk::Prose(prose.join("\n")));
                 prose.clear();
@@ -1039,7 +1055,8 @@ fn split_md_chunks(src: &str) -> Vec<MdChunk> {
             i += 1;
             let mut body: Vec<&str> = Vec::new();
             while i < lines.len() {
-                if is_fence_close(lines[i]) {
+                let closing = lines[i].trim();
+                if closing.len() >= length && closing.bytes().all(|byte| byte == marker) {
                     i += 1;
                     break;
                 }
@@ -1076,28 +1093,34 @@ fn split_md_chunks(src: &str) -> Vec<MdChunk> {
     out
 }
 
-/// Opening fence: line begins with ``` (optional language tag).
-fn fence_open_lang(line: &str) -> Option<Option<String>> {
-    let t = line.trim_start();
-    if !t.starts_with("```") {
+fn fence_open(line: &str) -> Option<(u8, usize, Option<String>)> {
+    let line = line.trim_start();
+    let marker = *line.as_bytes().first()?;
+    if !matches!(marker, b'`' | b'~') {
         return None;
     }
-    // Bare ``` is a close fence when scanning body; treat as open only if it has
-    // a language/info string, OR we use it as open when not inside a fence (caller
-    // always treats first ``` as open). Closing is handled by is_fence_close.
-    let rest = t[3..].trim();
-    if rest.is_empty() {
-        Some(None)
-    } else {
-        // Drop trailing backticks from info string if any
-        let lang = rest.split_whitespace().next().unwrap_or(rest);
-        Some(Some(lang.to_string()))
+    let length = line.bytes().take_while(|&byte| byte == marker).count();
+    let info = &line[length..];
+    if length < 3 || (marker == b'`' && info.contains('`')) {
+        return None;
     }
+    Some((
+        marker,
+        length,
+        info.split_whitespace().next().map(str::to_owned),
+    ))
 }
 
-fn is_fence_close(line: &str) -> bool {
-    let t = line.trim();
-    t.starts_with("```") && t[3..].chars().all(|c| c == '`' || c.is_whitespace())
+#[cfg(test)]
+#[test]
+fn preserves_markdown_diff_fences_and_literal_nested_backticks() {
+    let chunks = split_md_chunks("~~~~patch\n@@ -1 +1 @@\n-old\n+new\n~~~~\n````diff\n```\n````");
+    assert!(
+        matches!(&chunks[0], MdChunk::Code { lang: Some(lang), code } if lang == "patch" && code.ends_with("+new"))
+    );
+    assert!(
+        matches!(&chunks[1], MdChunk::Code { lang: Some(lang), code } if lang == "diff" && code == "```")
+    );
 }
 
 /// IDE-style fenced code panel: language chip + text Copy (no Windows-broken emoji).
@@ -1345,17 +1368,42 @@ fn render_md_table_rows(ui: &mut Ui, headers: &[String], rows: &[Vec<String>], t
     }
 }
 
-/// Action chip under assistant panel.
-fn message_action_btn(ui: &mut Ui, label: &str) -> egui::Response {
+fn message_action_icon(ui: &mut Ui, icon: IconKind, label: &str, enabled: bool) -> bool {
+    ui.add_enabled_ui(enabled, |ui| icons::icon_btn(ui, icon, label).clicked())
+        .inner
+}
+
+fn copy_message_button(ui: &mut Ui, text: &str) {
+    let id = ui.make_persistent_id("message-copy-until");
+    let now = ui.input(|input| input.time);
+    let copied = ui.data(|data| data.get_temp::<f64>(id).is_some_and(|until| until > now));
+    let (icon, label) = if copied {
+        (IconKind::Check, crate::i18n::t().copied)
+    } else {
+        (IconKind::Copy, crate::i18n::t().copy)
+    };
+    if message_action_icon(ui, icon, label, !text.is_empty()) {
+        const FEEDBACK_SECS: f64 = 1.4;
+        ui.ctx().copy_text(text.to_owned());
+        ui.data_mut(|data| data.insert_temp(id, now + FEEDBACK_SECS));
+        ui.ctx().request_repaint();
+        ui.ctx().request_repaint_after_secs(FEEDBACK_SECS as f32);
+    }
+}
+
+/// Text action on a code or diff card.
+fn action_button(label: &str) -> egui::Button<'_> {
     let p = theme::t();
-    let resp = ui.add(
-        egui::Button::new(RichText::new(label).size(11.5).color(p.text_2))
-            .fill(Color32::TRANSPARENT)
-            .stroke(Stroke::NONE)
-            .corner_radius(6)
-            .min_size(Vec2::new(44.0, 24.0))
-            .sense(Sense::click()),
-    );
+    egui::Button::new(RichText::new(label).size(11.5).color(p.text_2))
+        .fill(Color32::TRANSPARENT)
+        .stroke(Stroke::NONE)
+        .corner_radius(6)
+        .min_size(Vec2::new(30.0, 24.0))
+        .sense(Sense::click())
+}
+
+pub(super) fn message_action_btn(ui: &mut Ui, label: &str) -> egui::Response {
+    let resp = ui.add(action_button(label));
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         ui.painter().rect_filled(
@@ -1369,60 +1417,4 @@ fn message_action_btn(ui: &mut Ui, label: &str) -> egui::Response {
         );
     }
     resp
-}
-
-/// Thin left spine for tool / thought / status chain (aligned with prose rail).
-fn with_chain_rail(
-    ui: &mut Ui,
-    col_w: f32,
-    in_chain: bool,
-    prev_chain: bool,
-    next_chain: bool,
-    rail_color: Color32,
-    add_contents: impl FnOnce(&mut Ui),
-) {
-    let rail_w = 10.0;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        // Match assistant left rail gutter
-        ui.add_space(theme::CHAT_RAIL + 12.0);
-        if in_chain {
-            let (rail_rect, _) = ui.allocate_exact_size(Vec2::new(rail_w, 1.0), Sense::hover());
-            let content_w = (col_w - theme::CHAT_RAIL - 12.0 - rail_w).max(60.0);
-            let resp = ui
-                .allocate_ui_with_layout(
-                    Vec2::new(content_w, ui.available_height()),
-                    Layout::top_down(Align::LEFT),
-                    |ui| {
-                        ui.set_width(content_w);
-                        ui.set_max_width(content_w);
-                        add_contents(ui);
-                    },
-                )
-                .response;
-            let x = rail_rect.center().x;
-            let top = resp.rect.top();
-            let bot = resp.rect.bottom();
-            let mid_y = resp.rect.center().y;
-            let painter = ui.painter();
-            let line = Stroke::new(1.25, rail_color);
-            if prev_chain {
-                painter.line_segment([egui::pos2(x, top), egui::pos2(x, mid_y - 3.5)], line);
-            }
-            if next_chain {
-                painter.line_segment([egui::pos2(x, mid_y + 3.5), egui::pos2(x, bot)], line);
-            }
-            painter.circle_filled(egui::pos2(x, mid_y), 2.5, rail_color);
-        } else {
-            let content_w = (col_w - theme::CHAT_RAIL - 12.0).max(60.0);
-            ui.allocate_ui_with_layout(
-                Vec2::new(content_w, ui.available_height()),
-                Layout::top_down(Align::LEFT),
-                |ui| {
-                    ui.set_max_width(content_w);
-                    add_contents(ui);
-                },
-            );
-        }
-    });
 }

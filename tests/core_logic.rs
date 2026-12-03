@@ -155,6 +155,7 @@ fn group_sessions_by_project_dir() {
     let t2 = chrono::Utc.with_ymd_and_hms(2026, 7, 2, 0, 0, 0).unwrap();
     let sessions = vec![
         LocalSession {
+            pinned: false,
             id: "a".into(),
             title: "A1".into(),
             cwd: r"D:\Data\Rust\GrokApp".into(),
@@ -166,6 +167,7 @@ fn group_sessions_by_project_dir() {
             summary_path: Default::default(),
         },
         LocalSession {
+            pinned: false,
             id: "b".into(),
             title: "B1".into(),
             cwd: r"D:/Data/Go/TKCPO-Next".into(),
@@ -177,6 +179,7 @@ fn group_sessions_by_project_dir() {
             summary_path: Default::default(),
         },
         LocalSession {
+            pinned: false,
             id: "c".into(),
             title: "A2".into(),
             cwd: r"D:\Data\Rust\GrokApp\".into(),

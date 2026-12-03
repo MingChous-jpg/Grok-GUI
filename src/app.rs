@@ -1,4 +1,8 @@
+mod conversations;
 mod desktop;
+mod usage_workspace;
+mod file_context;
+mod message_actions;
 
 use crate::acp::parse::build_history_bootstrap;
 use crate::acp::{
@@ -33,7 +37,7 @@ use crate::ui::slash::{self, SlashAction, SlashEntry};
 use crate::ui::theme;
 use crate::ui::widgets::{
     self, context_meter, ghost_button, hairline, nav_row, primary_button, project_row, quiet_link,
-    search_field, session_row, soft_action, status_dot, tree_section_head, SessionActivity,
+    search_field, soft_action, status_dot, tree_section_head,
 };
 use crate::ui::{chat_view, dropdown};
 use crate::update::{self, UpdateCheckResult, UpdateUiState};
@@ -61,6 +65,7 @@ const CANVAS_CORNER: u8 = 14;
 enum Workspace {
     Chat,
     Logs,
+    Usage,
     Help,
     Settings,
 }
@@ -84,6 +89,10 @@ pub struct GrokApp {
     settings: SettingsState,
 
     workspace: Workspace,
+    providers: crate::providers::Providers,
+    usage: crate::usage::Ledger,
+    usage_page: crate::ui::usage::Page,
+    provider_editor: crate::ui::usage::Editor,
     quick_search: crate::ui::quick_search::Search,
     help_tab: crate::ui::help::HelpTab,
     sidebar_open: bool,
@@ -94,9 +103,18 @@ pub struct GrokApp {
     input: String,
     /// Images waiting to be sent with the next message (Ctrl+V / 附件 / 拖放).
     pending_images: Vec<PendingImage>,
+    pending_files: Vec<crate::file_context::FileContext>,
+    drafts: std::collections::HashMap<conversations::DraftKey, conversations::ComposerDraft>,
+    background_turn: Option<conversations::BackgroundTurn>,
+    recent_timelines: std::collections::VecDeque<(String, Vec<TimelineItem>)>,
+    unread_sessions: conversations::UnreadSessions,
+    file_completion: crate::ui::file_context::Completion,
     /// Cached egui textures for pending image thumbs (id → handle).
     thumb_textures: std::collections::HashMap<String, egui::TextureHandle>,
     timeline: Vec<TimelineItem>,
+    saved_agent: Option<message_actions::SavedAgent>,
+    edit_message: Option<message_actions::MessageEdit>,
+    action_feedback: Option<(String, std::time::Instant)>,
     timeline_layout: chat_view::TimelineLayout,
     context_estimate: std::cell::Cell<Option<u64>>,
     logs: RuntimeLogs,
@@ -114,7 +132,7 @@ pub struct GrokApp {
     /// Project keys (normalized cwd) that the user collapsed in the sidebar.
     collapsed_projects: HashSet<String>,
     /// Rename dialog: (session, draft title).
-    rename_draft: Option<(LocalSession, String)>,
+    rename_draft: Option<conversations::RenameDraft>,
     /// Chat scroll is not at bottom → show floating jump button.
     chat_away_from_bottom: bool,
     /// Scroll the timeline so this item id is visible (one-shot, cleared after paint).
@@ -191,6 +209,7 @@ pub struct GrokApp {
     image_resolution: String,
     image_generating: bool,
     image_generation_rx: Option<std_mpsc::Receiver<ImageGenerationEvent>>,
+    image_generation_draft: Option<conversations::DraftKey>,
 
     /// Product share card shown from the sidebar or Settings → About.
     share_open: bool,
@@ -332,6 +351,17 @@ impl GrokApp {
         cc.egui_ctx
             .options_mut(|options| options.zoom_with_keyboard = false);
 
+        let providers = crate::providers::Providers::load().unwrap_or_else(|err| {
+            tracing::warn!("could not load provider settings: {err}");
+            Default::default()
+        });
+        if let Some(provider) = providers.current() {
+            config.model.clone_from(&provider.model);
+        }
+        let usage = crate::usage::Ledger::load().unwrap_or_else(|err| {
+            tracing::warn!("could not load request history: {err}");
+            crate::usage::Ledger { requests: Vec::new(), revision: 0 }
+        });
         let mut app = Self {
             glass_context: cc.egui_ctx.clone(),
             ambient: crate::ui::ambient::AmbientLight::new(cc.gl.as_deref()),
@@ -339,14 +369,27 @@ impl GrokApp {
             sidebar_open: config.sidebar_open,
             config,
             workspace: Workspace::Chat,
+            providers,
+            usage,
+            usage_page: Default::default(),
+            provider_editor: Default::default(),
             help_tab: Default::default(),
             quick_search: Default::default(),
             compact_sidebar_open: false,
             focus_sessions: false,
             input: String::new(),
             pending_images: Vec::new(),
+            pending_files: Vec::new(),
+            drafts: Default::default(),
+            background_turn: None,
+            recent_timelines: Default::default(),
+            unread_sessions: Default::default(),
+            file_completion: Default::default(),
             thumb_textures: std::collections::HashMap::new(),
             timeline: Vec::new(),
+            saved_agent: None,
+            edit_message: None,
+            action_feedback: None,
             timeline_layout: Default::default(),
             context_estimate: Default::default(),
             logs: RuntimeLogs::default(),
@@ -405,6 +448,7 @@ impl GrokApp {
             image_resolution: "1k".into(),
             image_generating: false,
             image_generation_rx: None,
+            image_generation_draft: None,
             share_open: false,
             share_copied: false,
             md_cache: CommonMarkCache::default(),
@@ -441,7 +485,7 @@ impl GrokApp {
         // Defer agent connect — spawning grok during first frames can race with
         // window creation and look like a crash on some machines.
         let cli_ok = resolve_grok_binary(&app.config.grok_path).is_ok();
-        let auth_ok = is_cli_authenticated();
+        let auth_ok = app.providers.current().is_some() || is_cli_authenticated();
         app.pending_connect = cli_ok && auth_ok && app.config.auto_connect;
         app.onboarding_open = !cli_ok || !auth_ok;
         app.pending_update_check = app.config.check_updates_on_startup;
@@ -522,55 +566,53 @@ impl GrokApp {
         self.last_session_scan = Some(std::time::Instant::now());
     }
 
-    /// Optimistic sidebar + durable App index update.
-    fn touch_session_list(&mut self, user_text: &str) {
-        let title_hint: String = user_text
-            .chars()
-            .take(36)
-            .collect::<String>()
-            .replace('\n', " ");
+    fn touch_session_list(&mut self, title: Option<&str>) {
         if let Some(sid) = self.store.session_id_owned() {
             let _ = touch_session(
                 &sid,
-                Some(title_hint.as_str()).filter(|s| !s.is_empty()),
-                Some(self.config.cwd.as_str()),
-                Some(self.config.model.as_str()),
+                title,
+                Some(&self.config.cwd),
+                Some(&self.config.model),
                 true,
             );
-            // Refresh in-memory list from index (keeps sort/order correct)
             self.reload_local_sessions();
         }
     }
 
-    /// Register / refresh a session id into the App index (isolation boundary).
-    fn register_app_session(&mut self, session_id: &str) {
-        let title_hint = self.timeline.iter().rev().find_map(|item| match item {
-            TimelineItem::UserMessage { text, .. } => {
-                let title = text.chars().take(36).collect::<String>().replace('\n', " ");
-                (!title.trim().is_empty()).then_some(title)
+    fn register_app_session(&mut self, session_id: &str, origin: Option<(&str, &str)>) {
+        let title = self.timeline.iter().find_map(|item| match item {
+            TimelineItem::UserMessage {
+                text,
+                files,
+                attachments,
+                ..
+            } => {
+                let file_label = files.first().map(crate::file_context::FileContext::label);
+                let image_label =
+                    (!attachments.is_empty()).then_some(crate::ui::desktop::tr("Image", "图片"));
+                crate::local::app_index::title_from_composer(
+                    text,
+                    file_label.as_deref().or(image_label),
+                )
             }
             _ => None,
         });
-        let _ = touch_session(
-            session_id,
-            title_hint.as_deref(),
-            Some(self.config.cwd.as_str()),
-            Some(self.config.model.as_str()),
-            false,
-        );
+        let (cwd, model) = origin.unwrap_or((&self.config.cwd, &self.config.model));
+        let _ = touch_session(session_id, title.as_deref(), Some(cwd), Some(model), false);
         let _ = sync_record_from_disk(session_id);
         self.reload_local_sessions();
     }
 
     /// End turn only if `turn_gen` still owns the UI (ignores stale RPC completions).
     fn finish_turn_if_gen(&mut self, turn_gen: u64, status: impl Into<String>) -> bool {
-        if !self.store.end_turn_if_gen(turn_gen) {
+        if !self.store.is_turn_gen(turn_gen) {
             return false;
         }
         self.stop_stream_pump();
         self.smooth_assistant.finish();
         self.smooth_thought.finish();
         self.finalize_open_streams();
+        self.store.end_turn();
         self.mark_running_tools_terminal("completed");
         self.status = status.into();
         true
@@ -737,7 +779,7 @@ impl GrokApp {
     fn readiness(&self) -> (bool, bool) {
         (
             resolve_grok_binary(&self.config.grok_path).is_ok(),
-            is_cli_authenticated() && !self.runtime_auth_rejected,
+            (self.providers.current().is_some() || is_cli_authenticated()) && !self.runtime_auth_rejected,
         )
     }
 
@@ -768,7 +810,7 @@ impl GrokApp {
             self.settings.cli_status.authenticated = false;
         }
         let installed = self.settings.cli_status.installed;
-        let authenticated = self.settings.cli_status.authenticated;
+        let authenticated = self.providers.current().is_some() || self.settings.cli_status.authenticated;
         if installed && authenticated {
             self.onboarding_open = false;
             self.login_started = false;
@@ -836,7 +878,7 @@ impl GrokApp {
         if self.image_generating {
             return;
         }
-        if self.pending_images.len() >= attachments::MAX_ATTACHMENTS {
+        if self.pending_images.len() + self.pending_files.len() >= attachments::MAX_ATTACHMENTS {
             self.error_banner = Some(crate::i18n::max_attachments(attachments::MAX_ATTACHMENTS));
             return;
         }
@@ -857,6 +899,7 @@ impl GrokApp {
         };
         let (tx, rx) = std_mpsc::channel();
         self.image_generation_rx = Some(rx);
+        self.image_generation_draft = Some(self.draft_key());
         self.image_generating = true;
         self.status = crate::i18n::t().image_generating.into();
         self.error_banner = None;
@@ -872,7 +915,17 @@ impl GrokApp {
             return;
         };
         self.image_generation_rx = None;
+        let origin = self.image_generation_draft.take();
         self.image_generating = false;
+        if let Some(key) = origin.filter(|key| self.draft_key() != *key) {
+            if let Ok(image) = result {
+                self.add_image_to_draft(key, image);
+                self.image_prompt.clear();
+                self.image_generation_open = false;
+            }
+            ctx.request_repaint();
+            return;
+        }
         match result {
             Ok(mut image) => {
                 let next = (self.pending_images.len() + 1) as u32;
@@ -901,6 +954,11 @@ impl GrokApp {
     }
 
     fn handle_settings_ui(&mut self, ui: &mut Ui) {
+        if self.settings.tab == crate::ui::settings::SettingsTab::Providers {
+            self.ui_provider_settings(ui);
+            return;
+        }
+        self.provider_editor.close();
         let ctx = ui.ctx().clone();
         let ctx = &ctx;
         let actions = draw_settings(ui, &mut self.settings, &self.local_sessions, &self.update);
@@ -1025,6 +1083,9 @@ impl GrokApp {
         self.config.show_tray = s.show_tray;
         self.config.close_to_tray = s.close_to_tray;
         self.config.notify_on_turn_complete = s.notify_on_turn_complete;
+        if !self.config.notify_on_turn_complete {
+            self.unread_sessions.clear();
+        }
         self.config.notify_only_when_unfocused = s.notify_only_when_unfocused;
         // Keep settings fields in sync with sanitized values
         self.settings.user_display_name = self.config.user_display_name.clone();
@@ -1125,41 +1186,54 @@ impl GrokApp {
     }
 
     fn open_local_session(&mut self, sess: &LocalSession, ctx: &egui::Context) {
-        if self.prompt_active() {
-            self.error_banner = Some(crate::i18n::t().err_busy.into());
+        self.rename_draft = None;
+        self.edit_message = None;
+        self.unread_sessions.read(&sess.id);
+        if self.store.session_id() == Some(sess.id.as_str()) {
             return;
         }
+        self.leave_draft();
+        self.park_turn();
         self.new_chat_draft = None;
-        // Preview timeline from disk immediately (last N items of full parse).
-        // session/load will re-broadcast the same history as session/update —
-        // suppress those so we do not double-render ("轮回" duplicates).
-        let timeline = load_session_timeline(&sess.path, 200);
-        self.timeline = timeline;
+        let live = self.restore_turn(Some(&sess.id), &sess.cwd);
+        if !live {
+            self.error_banner = None;
+            self.saved_agent = None;
+            match crate::transcript::load(&sess.id) {
+                Ok(Some(saved)) => {
+                    self.timeline = saved.items;
+                    self.saved_agent = Some(message_actions::SavedAgent(saved.agent_id, saved.provider_id));
+                }
+                result => {
+                    self.timeline = self
+                        .take_recent_timeline(&sess.id)
+                        .unwrap_or_else(|| load_session_timeline(&sess.path, 0));
+                    if let Err(error) = result {
+                        self.error_banner = Some(error.to_string());
+                    }
+                }
+            }
+            self.smooth_assistant.clear();
+            self.smooth_thought.clear();
+            self.context_used = None;
+            self.context_max = None;
+            self.context_note = None;
+            self.store.replace_view_session(Some(sess.id.clone()));
+            self.needs_history_bootstrap = false;
+            self.suppress_stream_updates = false;
+        }
         self.timeline_layout.clear();
         self.context_estimate.set(None);
         self.show_all_history = false;
-        self.smooth_assistant.clear();
-        self.smooth_thought.clear();
-        self.store.on_switch_session_view(sess.id.clone());
-        self.store.clear_stream_cursors();
-        // Only clear live tool row when viewing a different session than the busy one
-        if self.store.busy_session_id() != Some(sess.id.as_str()) {
-            // keep sticky busy; tool chip is for active turn — hide on foreign view
-            // (sidebar still uses busy_session_id)
-        }
         self.scroll_to_bottom = true;
+        self.chat_away_from_bottom = false;
         self.scroll_to_item_id = None;
         self.focused_user_msg_id = None;
-        self.input.clear();
-        self.slash_selected = 0;
-        self.pending_images.clear();
-        self.thumb_textures.clear();
         self.message_textures.clear();
-        self.needs_history_bootstrap = false;
-        self.suppress_stream_updates = true;
         if !sess.cwd.is_empty() {
             self.config.cwd = sess.cwd.clone();
         }
+        self.restore_draft();
 
         // Expand this session's project group in the sidebar
         let pkey = normalize_project_key(&sess.cwd);
@@ -1168,14 +1242,20 @@ impl GrokApp {
             self.collapsed_projects.insert(format!("__exp:{pkey}"));
         }
 
-        if !sess.model.is_empty() {
+        if self.providers.current().is_none() && !sess.model.is_empty() {
             self.config.model = sess.model.clone();
         }
         let _ = self.config.save();
 
-        let sid = sess.id.clone();
+        let Some(sid) = self.selected_agent_id().map(str::to_owned) else {
+            return;
+        };
         let cwd = sess.cwd.clone();
+        if live || self.prompt_active() {
+            return;
+        }
         self.status = crate::i18n::session_label(&short_id(&sid));
+        self.suppress_stream_updates = true;
 
         let client = self.client.lock().clone();
         if let Some(client) = client {
@@ -1230,6 +1310,7 @@ impl GrokApp {
         let generation = self.connect_generation.fetch_add(1, Ordering::SeqCst) + 1;
         let old_client = self.client.lock().take();
         let config = self.config.clone();
+        let provider = self.providers.current().cloned();
         let client_slot = self.client.clone();
         let connect_generation = self.connect_generation.clone();
         let event_tx = self.event_tx.clone();
@@ -1245,7 +1326,11 @@ impl GrokApp {
                 return;
             }
 
-            match AcpClient::start(&config, event_tx.clone()).await {
+            let start = async {
+                let runtime = provider.as_ref().map(crate::providers::Runtime::prepare).transpose()?;
+                AcpClient::start_with_provider(&config, event_tx.clone(), runtime).await
+            };
+            match start.await {
                 Ok(client) => {
                     if connect_generation.load(Ordering::SeqCst) != generation {
                         client.shutdown().await;
@@ -1284,7 +1369,14 @@ impl GrokApp {
             });
         }
         self.agent_pid = None;
-        self.store.disconnect();
+        self.with_background_turn(|app, _| {
+            app.smooth_assistant.finish();
+            app.smooth_thought.finish();
+            app.finalize_open_streams();
+            app.mark_running_tools_terminal("cancelled");
+            app.store.disconnect();
+        });
+        self.pending_user_question = None;
         self.status = crate::i18n::t().status_disconnected.into();
     }
 
@@ -1352,45 +1444,51 @@ impl GrokApp {
     }
 
     fn begin_new_chat_in(&mut self, cwd: String) {
-        if self.prompt_active() {
-            self.error_banner = Some(crate::i18n::t().err_busy.into());
+        self.rename_draft = None;
+        self.edit_message = None;
+        let cwd = cwd.trim().to_string();
+        if self
+            .new_chat_draft
+            .as_ref()
+            .is_some_and(|draft| normalize_project_key(&draft.cwd) == normalize_project_key(&cwd))
+        {
+            self.input_focus_request = true;
             return;
         }
-
-        self.stop_stream_pump();
-        self.timeline.clear();
+        self.leave_draft();
+        self.park_turn();
+        let live = self.restore_turn(None, &cwd);
+        if !live {
+            self.timeline.clear();
+            self.saved_agent = None;
+            self.smooth_assistant.clear();
+            self.smooth_thought.clear();
+            self.store.replace_view_session(None);
+            self.needs_history_bootstrap = false;
+            self.suppress_stream_updates = false;
+            self.error_banner = None;
+            self.context_used = None;
+            self.context_max = None;
+            self.context_note = None;
+        }
         self.timeline_layout.clear();
         self.context_estimate.set(None);
         self.show_all_history = false;
-        self.smooth_assistant.clear();
-        self.smooth_thought.clear();
-        self.store.on_new_chat();
-        self.input.clear();
-        self.slash_selected = 0;
-        self.pending_images.clear();
-        self.thumb_textures.clear();
         self.message_textures.clear();
-        self.input_focus_request = true;
         self.scroll_to_bottom = true;
+        self.chat_away_from_bottom = false;
         self.scroll_to_item_id = None;
         self.focused_user_msg_id = None;
-        self.needs_history_bootstrap = false;
-        self.suppress_stream_updates = false;
-        self.error_banner = None;
 
-        // Drop the previously loaded agent session, but deliberately do not
-        // call session/new. AcpClient::prompt_blocks creates it lazily.
-        if let Some(client) = self.client.lock().clone() {
-            client.clear_session();
-        }
-
-        let cwd = cwd.trim().to_string();
         if cwd != self.config.cwd && std::path::Path::new(&cwd).is_dir() {
             self.config.cwd.clone_from(&cwd);
             let _ = self.config.save();
         }
-        self.status = crate::i18n::new_session_status(&widgets::path_short(&cwd, 28));
-        self.new_chat_draft = Some(NewChatDraft { cwd });
+        if !live {
+            self.status = crate::i18n::new_session_status(&widgets::path_short(&cwd, 28));
+        }
+        self.new_chat_draft = (!live).then_some(NewChatDraft { cwd });
+        self.restore_draft();
     }
 
     /// Commit the local draft's workspace immediately before the first send.
@@ -1515,7 +1613,7 @@ impl GrokApp {
 
     fn send_prompt(&mut self, ctx: &egui::Context) {
         let text = self.input.trim().to_string();
-        if text.is_empty() && self.pending_images.is_empty() {
+        if text.is_empty() && self.pending_images.is_empty() && self.pending_files.is_empty() {
             return;
         }
         // If UI thinks we're free but agent still has a prompt RPC open, cancel first.
@@ -1532,13 +1630,29 @@ impl GrokApp {
         }
         // Capture the routing contract before committing the draft. Existing
         // chats must bind this exact id; fresh drafts must force session/new.
-        let target_session_id = if self.new_chat_draft.is_some() {
+        let target_session_id = if self.new_chat_draft.is_some()
+            || (self.saved_agent.is_some() && self.needs_history_bootstrap)
+        {
             None
-        } else if let Some(session_id) = self.store.session_id_owned() {
-            Some(session_id)
+        } else if self.store.session_id().is_some() {
+            self.selected_agent_id().map(str::to_owned)
         } else {
             self.error_banner = Some(crate::i18n::session_binding_error());
             return;
+        };
+        if target_session_id.is_none() && self.store.session_id().is_some() && self.providers.current().is_some()
+            && self.saved_agent.is_none()
+        {
+            self.saved_agent = Some(message_actions::SavedAgent(None, None));
+        }
+        let saved_start = self.saved_agent.is_some() && target_session_id.is_none();
+        if saved_start {
+            self.needs_history_bootstrap = false;
+        }
+        let saved_bootstrap = if saved_start {
+            crate::transcript::continuation(&self.timeline)
+        } else {
+            None
         };
         let mut images = std::mem::take(&mut self.pending_images);
         self.thumb_textures.clear();
@@ -1561,37 +1675,28 @@ impl GrokApp {
         };
         let chat_images: Vec<ChatImage> = images.iter().map(|i| i.to_chat_image()).collect();
         let blocks = attachments::build_prompt_blocks(&text, &images);
-        // User-visible text includes path notes so history matches what agent saw
-        let display_text = if images.is_empty() {
-            text.clone()
-        } else {
-            let mut t = text.clone();
-            if !t.is_empty() {
-                t.push_str("\n\n");
-            }
-            for img in &images {
-                let n = img.label_index.max(1);
-                let path = img
-                    .disk_path
-                    .as_ref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_default();
-                t.push_str(&format!(
-                    "{}\n",
-                    crate::i18n::image_n_path(n as usize, &path)
-                ));
-            }
-            t
-        };
+        let files = std::mem::take(&mut self.pending_files);
+        let file_context_for_agent = files.clone();
+        self.file_completion.dismiss();
+        let file_label = files.first().map(crate::file_context::FileContext::label);
+        let image_label = (!images.is_empty()).then_some(crate::ui::desktop::tr("Image", "图片"));
+        let session_title_hint = crate::local::app_index::title_from_composer(
+            &text,
+            file_label.as_deref().or(image_label),
+        );
 
         self.context_estimate.set(None);
         self.timeline.push(TimelineItem::UserMessage {
             id: Uuid::new_v4().to_string(),
-            text: display_text.clone(),
+            text: self.input.trim().to_owned(),
             attachments: chat_images,
+            files,
         });
         self.input.clear();
         let turn_gen = self.store.begin_turn();
+        if target_session_id.is_none() {
+            self.suppress_stream_updates = false;
+        }
         self.smooth_assistant.clear();
         self.smooth_thought.clear();
         self.status = if images.is_empty() {
@@ -1602,10 +1707,12 @@ impl GrokApp {
         self.scroll_to_bottom = true;
         self.chat_away_from_bottom = false;
         self.error_banner = None;
-        self.touch_session_list(&display_text);
+        self.touch_session_list(session_title_hint.as_deref());
         self.start_stream_pump(ctx);
 
-        let bootstrap = if self.needs_history_bootstrap {
+        let bootstrap = if saved_start {
+            saved_bootstrap
+        } else if self.needs_history_bootstrap {
             self.needs_history_bootstrap = false;
             let turns = self.collect_history_turns();
             // exclude the message we just pushed for bootstrap? include prior only
@@ -1623,16 +1730,78 @@ impl GrokApp {
             None
         };
 
+        self.dispatch_message(
+            ctx,
+            client,
+            blocks,
+            cwd,
+            file_context_for_agent,
+            bootstrap,
+            target_session_id,
+            turn_gen,
+        );
+    }
+
+    fn dispatch_message(
+        &self,
+        ctx: &egui::Context,
+        client: Arc<AcpClient>,
+        mut blocks: Vec<Value>,
+        cwd: String,
+        file_context_for_agent: Vec<crate::file_context::FileContext>,
+        bootstrap: Option<String>,
+        target_session_id: Option<String>,
+        turn_gen: u64,
+    ) {
         let event_tx = self.event_tx.clone();
         let repaint = ctx.clone();
+        let provider = self.providers.current().cloned();
+        let model = self.config.model.clone();
         self.rt.spawn(async move {
-            match client
-                .prompt_blocks(blocks, &cwd, bootstrap, target_session_id)
+            if !file_context_for_agent.is_empty() {
+                let root = std::path::PathBuf::from(&cwd);
+                if let Ok(block) = tokio::task::spawn_blocking(move || {
+                    crate::file_context::prompt_block(&file_context_for_agent, &root)
+                })
                 .await
-            {
-                Ok(stop) => {
+                {
+                    blocks.push(block);
+                }
+            }
+            use crate::usage::{Outcome, Request};
+            let started = std::time::Instant::now();
+            let outcome = client.prompt_with_usage(blocks, &cwd, bootstrap, target_session_id).await;
+            let info = outcome.as_ref().ok();
+            let tokens = info.and_then(|r| r.usage);
+            let model = info.and_then(|r| r.model.clone()).unwrap_or(model);
+            let multiplier = provider.as_ref().map_or(1.0, |p| p.multiplier);
+            let cost = provider.as_ref().and_then(|p| {
+                let price = |name: &str, tokens| {
+                    p.models.iter().find(|m| m.name == name)?.rates.map(|rates| rates.estimate(tokens, multiplier))
+                };
+                if let Some(report) = info.filter(|r| !r.models.is_empty()) {
+                    report.models.iter().try_fold(0.0, |sum, (name, tokens)| Some(sum + price(name, *tokens)?))
+                } else {
+                    price(&model, tokens?)
+                }
+            });
+            let status = if client.was_cancelled() || info.is_some_and(|r| r.stop == "cancelled") {
+                Outcome::Cancelled
+            } else if outcome.is_err() || info.is_some_and(|r| matches!(r.stop.as_str(), "refusal" | "error")) {
+                Outcome::Failed
+            } else {
+                Outcome::Success
+            };
+            let _ = event_tx.send(AgentEvent::RequestRecorded(Request {
+                at: chrono::Utc::now(),
+                provider_id: provider.as_ref().map_or_else(|| crate::providers::CLI.into(), |p| p.id.clone()),
+                provider: provider.as_ref().map_or_else(|| "Grok CLI".into(), |p| p.name.clone()),
+                model, tokens, millis: started.elapsed().as_millis() as u64, outcome: status, cost, multiplier,
+            }));
+            match outcome {
+                Ok(report) => {
                     let _ = event_tx.send(AgentEvent::PromptFinished {
-                        stop_reason: stop,
+                        stop_reason: report.stop,
                         turn_gen,
                     });
                 }
@@ -1648,7 +1817,7 @@ impl GrokApp {
     }
 
     fn add_pending_image(&mut self, mut img: PendingImage) {
-        if self.pending_images.len() >= attachments::MAX_ATTACHMENTS {
+        if self.pending_images.len() + self.pending_files.len() >= attachments::MAX_ATTACHMENTS {
             self.error_banner = Some(crate::i18n::max_attachments(attachments::MAX_ATTACHMENTS));
             return;
         }
@@ -1752,6 +1921,20 @@ impl GrokApp {
             return;
         }
 
+        if !self.paste_probe_from_menu {
+            if let Ok(paths) = attachments::clipboard_files() {
+                if !paths.is_empty() {
+                    if is_foreground() {
+                        for path in paths {
+                            self.add_attachment_path(&path);
+                        }
+                        self.input_focus_request = true;
+                    }
+                    self.cancel_clipboard_paste();
+                    return;
+                }
+            }
+        }
         let read = attachments::from_clipboard_ex();
         // Clipboard access can block while another process renders its data.
         if !is_foreground() {
@@ -1884,7 +2067,8 @@ impl GrokApp {
         });
         for (path, bytes, name) in drops {
             let result = if let Some(p) = path {
-                attachments::from_path(&p)
+                self.add_attachment_path(&p);
+                continue;
             } else if let Some(b) = bytes {
                 attachments::from_bytes(&b, if name.is_empty() { "drop.png" } else { &name })
             } else {
@@ -1926,12 +2110,29 @@ impl GrokApp {
         if let Some(t) = textures.get(&img.id) {
             return Some(t.clone());
         }
-        if img.rgba.len() != (img.width as usize) * (img.height as usize) * 4 {
+        let restored;
+        let pixels = if img.rgba.is_empty() {
+            let failed = egui::Id::new(("missing-history-image", &img.id));
+            if ctx.data(|data| data.get_temp::<bool>(failed).unwrap_or(false)) {
+                return None;
+            }
+            let Some(image) = crate::transcript::trusted_image_path(img)
+                .and_then(|path| attachments::from_path(&path).ok())
+            else {
+                ctx.data_mut(|data| data.insert_temp(failed, true));
+                return None;
+            };
+            restored = image.to_chat_image();
+            &restored
+        } else {
+            img
+        };
+        if pixels.rgba.len() != (pixels.width as usize) * (pixels.height as usize) * 4 {
             return None;
         }
         let color = egui::ColorImage::from_rgba_unmultiplied(
-            [img.width as usize, img.height as usize],
-            &img.rgba,
+            [pixels.width as usize, pixels.height as usize],
+            &pixels.rgba,
         );
         let tex = ctx.load_texture(
             format!("msg-img-{}", img.id),
@@ -1962,8 +2163,6 @@ impl GrokApp {
                 });
             }
         }
-        self.mark_running_tools_terminal("cancelled");
-        self.store.clear_live_tool();
         let _ = ctx;
         self.force_unlock_ui(crate::i18n::t().status_stopped);
     }
@@ -1971,6 +2170,10 @@ impl GrokApp {
     /// Free the UI. Always cancels the in-flight ACP prompt when a client exists —
     /// otherwise the next message double-books session/prompt and dies mid-reply.
     fn force_unlock_ui(&mut self, status: &str) {
+        self.with_background_turn(|app, _| app.force_unlock_turn(status));
+    }
+
+    fn force_unlock_turn(&mut self, status: &str) {
         self.stop_stream_pump();
         // Cancel agent first if still attached
         if let Some(client) = self.client.lock().clone() {
@@ -1978,10 +2181,10 @@ impl GrokApp {
                 let _ = client.cancel().await;
             });
         }
-        self.store.force_unlock();
         self.smooth_assistant.finish();
         self.smooth_thought.finish();
         self.finalize_open_streams();
+        self.store.force_unlock();
         self.mark_running_tools_terminal("cancelled");
         self.status = status.into();
     }
@@ -2099,6 +2302,13 @@ impl GrokApp {
     }
 
     fn poll_events(&mut self, ctx: &egui::Context) {
+        if self.event_rx.is_empty() {
+            return;
+        }
+        self.with_background_turn(|app, origin| app.poll_turn_events(ctx, origin));
+    }
+
+    fn poll_turn_events(&mut self, ctx: &egui::Context, origin: Option<(&str, &str)>) {
         // Collect auto-permission replies to dispatch after match
         let mut auto_perms: Vec<(serde_json::Value, String)> = Vec::new();
         let mut processed = 0usize;
@@ -2110,12 +2320,34 @@ impl GrokApp {
                 break;
             };
             processed += 1;
+            if !self.store.busy()
+                && matches!(
+                    &ev,
+                    AgentEvent::MessageChunk { .. }
+                        | AgentEvent::ThoughtChunk { .. }
+                        | AgentEvent::ToolCall { .. }
+                        | AgentEvent::ToolCallUpdate { .. }
+                        | AgentEvent::Plan { .. }
+                        | AgentEvent::Usage { .. }
+                )
+                && self.client.lock().as_ref().is_some_and(|client| {
+                    client.session_id().as_deref() != self.selected_agent_id()
+                })
+            {
+                // A trailing update from the last bound session must not enter another chat.
+                continue;
+            }
             self.context_estimate.set(None);
             // Any agent traffic counts as progress while a turn is open
             if self.store.busy() {
                 self.touch_activity();
             }
             match ev {
+                AgentEvent::RequestRecorded(request) => {
+                    if let Err(err) = self.usage.record(request) {
+                        self.logs.push_level(LogLevel::Warn, format!("无法写入用量记录 · {err}"));
+                    }
+                }
                 AgentEvent::Connected {
                     agent_name,
                     agent_version,
@@ -2231,16 +2463,27 @@ impl GrokApp {
                     }
                 }
                 AgentEvent::SessionCreated { session_id } => {
-                    self.store.set_session_id(Some(session_id.clone()));
+                    let provider = self.providers.current().map(|p| p.id.clone());
+                    if self.store.busy()
+                        && self.saved_agent.is_some()
+                        && self.store.session_id().is_some()
+                    {
+                        self.saved_agent =
+                            Some(message_actions::SavedAgent(Some(session_id.clone()), provider));
+                        self.save_managed_transcript();
+                    } else {
+                        self.store.set_session_id(Some(session_id.clone()));
+                        self.register_app_session(&session_id, origin);
+                        if provider.is_some() {
+                            self.saved_agent = Some(message_actions::SavedAgent(Some(session_id.clone()), provider));
+                            self.save_managed_transcript();
+                        }
+                    }
                     self.status = crate::i18n::session_label(&short_id(&session_id));
                     self.logs.push(format!("session: {session_id}"));
-                    // App-owned index entry (not automatic CLI dump)
-                    self.register_app_session(&session_id);
                 }
                 AgentEvent::SessionLoaded { session_id } => {
-                    // The sidebar selection is authoritative. A stale async
-                    // load must never replace it.
-                    if self.store.session_id() == Some(session_id.as_str()) {
+                    if self.selected_agent_id() == Some(session_id.as_str()) {
                         self.status = crate::i18n::session_label(&short_id(&session_id));
                     }
                     self.logs.push(format!("session loaded: {session_id}"));
@@ -2252,8 +2495,9 @@ impl GrokApp {
                     let mode = AgentMode::from_id(&mode_id);
                     // Ignore delayed updates from a session that is no longer
                     // selected; the user's current composer choice wins.
-                    if session_id.as_deref().is_none()
-                        || session_id.as_deref() == self.store.session_id()
+                    if origin.is_none()
+                        && (session_id.as_deref().is_none()
+                            || session_id.as_deref() == self.selected_agent_id())
                     {
                         self.config.set_agent_mode(mode);
                         let _ = self.config.save();
@@ -2311,6 +2555,7 @@ impl GrokApp {
                     kind,
                     status,
                     raw_input,
+                    output,
                 } => {
                     if self.suppress_stream_updates {
                         continue;
@@ -2340,6 +2585,7 @@ impl GrokApp {
                             kind: k,
                             status: s,
                             detail: d,
+                            output: o,
                             ..
                         } = &mut self.timeline[idx]
                         {
@@ -2362,6 +2608,7 @@ impl GrokApp {
                                 if !detail.is_empty() && d.is_empty() {
                                     *d = detail.clone();
                                 }
+                                crate::acp::parse::append_tool_output(o, output.clone());
                                 push_new = false;
                             }
                         }
@@ -2379,6 +2626,7 @@ impl GrokApp {
                             kind,
                             status: st,
                             detail,
+                            output: output.unwrap_or_default(),
                         });
                     }
                     if !self.chat_away_from_bottom {
@@ -2435,7 +2683,7 @@ impl GrokApp {
                             if let TimelineItem::Tool {
                                 title: t,
                                 status: s,
-                                detail: d,
+                                output,
                                 ..
                             } = &mut self.timeline[idx]
                             {
@@ -2452,17 +2700,7 @@ impl GrokApp {
                                         last_title = t.clone();
                                     }
                                 }
-                                if let Some(ct) = content_text.clone() {
-                                    if !ct.is_empty() {
-                                        let one_line = ct.replace('\n', " ");
-                                        if d.len() < 200 {
-                                            if !d.is_empty() {
-                                                d.push(' ');
-                                            }
-                                            d.push_str(&truncate_str(&one_line, 120));
-                                        }
-                                    }
-                                }
+                                crate::acp::parse::append_tool_output(output, content_text);
                                 if terminal {
                                     self.status = crate::i18n::tool_done_status(&last_title);
                                     self.store.clear_live_tool();
@@ -2479,9 +2717,7 @@ impl GrokApp {
                             _ => false,
                         }) {
                             if let TimelineItem::Tool {
-                                title: t,
-                                detail: d,
-                                ..
+                                title: t, output, ..
                             } = &mut self.timeline[idx]
                             {
                                 if let Some(tt) = title {
@@ -2489,17 +2725,7 @@ impl GrokApp {
                                         *t = tt;
                                     }
                                 }
-                                if let Some(ct) = content_text {
-                                    if !ct.is_empty() {
-                                        let one_line = ct.replace('\n', " ");
-                                        if d.len() < 200 {
-                                            if !d.is_empty() {
-                                                d.push(' ');
-                                            }
-                                            d.push_str(&truncate_str(&one_line, 120));
-                                        }
-                                    }
-                                }
+                                crate::acp::parse::append_tool_output(output, content_text);
                             }
                         }
                     }
@@ -2560,7 +2786,20 @@ impl GrokApp {
                     };
                     if self.finish_turn_if_gen(turn_gen, st) {
                         if let Some(sid) = self.store.session_id_owned() {
-                            let _ = sync_record_from_disk(&sid);
+                            if !cancelled {
+                                let visible = origin.is_none()
+                                    && self.workspace == Workspace::Chat
+                                    && !self.window_hidden;
+                                self.unread_sessions.complete(
+                                    &sid,
+                                    visible,
+                                    self.config.notify_on_turn_complete,
+                                );
+                            }
+                            self.save_managed_transcript();
+                            if self.saved_agent.is_none() {
+                                let _ = sync_record_from_disk(&sid);
+                            }
                             self.reload_local_sessions();
                         }
                         if !self.chat_away_from_bottom {
@@ -2589,7 +2828,8 @@ impl GrokApp {
                     );
                 }
                 AgentEvent::Error { message, turn_gen } => {
-                    let authentication_required = is_authentication_required_error(&message);
+                    let authentication_required = self.providers.current().is_none()
+                        && is_authentication_required_error(&message);
                     // Stale prompt error after user already unlocked / started a new turn
                     if let Some(g) = turn_gen {
                         if !self.store.is_turn_gen(g) && self.store.busy() {
@@ -2691,7 +2931,7 @@ impl GrokApp {
                 }
                 AgentEvent::Log { message } => {
                     if let Some(sid) = message.strip_prefix("SESSION_LOAD_DONE:") {
-                        if self.store.session_id() != Some(sid) {
+                        if self.selected_agent_id() != Some(sid) {
                             self.logs.push_level(
                                 LogLevel::Debug,
                                 format!(
@@ -2706,29 +2946,12 @@ impl GrokApp {
                         self.store.clear_stream_cursors();
                         self.smooth_assistant.clear();
                         self.smooth_thought.clear();
-                        // Re-sync from disk in case anything leaked before suppress was set
-                        if let Some(dir) = crate::local::app_index::find_cli_session_dir_public(sid)
-                        {
-                            let tl = load_session_timeline(&dir, 200);
-                            if !tl.is_empty() {
-                                self.timeline = tl;
-                                self.timeline_layout.clear();
-                                self.context_estimate.set(None);
-                            }
-                        } else if let Some(dir) = self.current_session_dir() {
-                            let tl = load_session_timeline(&dir, 200);
-                            if !tl.is_empty() {
-                                self.timeline = tl;
-                                self.timeline_layout.clear();
-                                self.context_estimate.set(None);
-                            }
-                        }
                         self.scroll_to_bottom = true;
                         self.logs
                             .push(format!("已加载会话 {sid}（历史不重复渲染）"));
                     } else if let Some(rest) = message.strip_prefix("BOOTSTRAP_NEEDED:") {
                         let (sid, _) = rest.split_once(':').unwrap_or((rest, ""));
-                        if self.store.session_id() == Some(sid) {
+                        if self.selected_agent_id() == Some(sid) {
                             self.needs_history_bootstrap = true;
                             self.suppress_stream_updates = false;
                             self.logs.push(message);
@@ -3407,6 +3630,8 @@ impl GrokApp {
     }
 
     fn open_settings(&mut self) {
+        self.provider_editor.close();
+        self.rename_draft = None;
         self.glass_context.memory_mut(|memory| memory.close_popup());
         self.workspace = Workspace::Settings;
         self.compact_sidebar_open = false;
@@ -3416,13 +3641,19 @@ impl GrokApp {
     }
 
     fn open_logs(&mut self) {
+        self.provider_editor.close();
+        self.rename_draft = None;
         self.glass_context.memory_mut(|memory| memory.close_popup());
         self.workspace = Workspace::Logs;
         self.compact_sidebar_open = false;
     }
 
     fn return_to_chat(&mut self, ctx: &egui::Context) {
+        self.provider_editor.close();
         self.workspace = Workspace::Chat;
+        if let Some(id) = self.store.session_id() {
+            self.unread_sessions.read(id);
+        }
         self.input_focus_request = true;
         ctx.request_repaint();
     }
@@ -3459,9 +3690,14 @@ impl GrokApp {
             icons::grok_logo(ui, 21.0);
             icons::grok_wordmark(ui, 18.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if widgets::icon_btn(ui, IconKind::Share, crate::i18n::t().share).clicked() {
-                    self.share_open = true;
-                    self.share_copied = false;
+                if widgets::icon_btn(
+                    ui,
+                    IconKind::Share,
+                    crate::ui::desktop::tr("Export chat as Markdown", "导出当前会话为 Markdown"),
+                )
+                .clicked()
+                {
+                    self.export_markdown(ui.ctx());
                 }
             });
         });
@@ -3494,6 +3730,7 @@ impl GrokApp {
                 .clicked()
             {
                 self.show_archive_panel = true;
+                self.rename_draft = None;
                 self.archived_sessions = list_archived_sessions();
             }
         });
@@ -3502,9 +3739,10 @@ impl GrokApp {
         // Session list fills remaining space above footer
         let mut open_sess: Option<LocalSession> = None;
         let mut toggle_project: Option<(String, bool)> = None;
-        let mut start_rename: Option<LocalSession> = None;
-        let mut do_archive: Option<LocalSession> = None;
-        let mut do_delete: Option<LocalSession> = None;
+        let mut session_action = None;
+        let mut rename_result = None;
+        let now = chrono::Utc::now();
+        ctx.request_repaint_after(std::time::Duration::from_secs(60));
         let mut new_in_project: Option<String> = None; // project path for new chat
         let groups = self.sidebar_project_groups();
         let current_project = normalize_project_key(&self.config.cwd);
@@ -3645,70 +3883,49 @@ impl GrokApp {
                                                 .color(theme::TEXT_3()),
                                         );
                                     }
-                                    for (si, s) in g.sessions.iter().enumerate() {
-                                        ui.push_id(("sess", si, s.id.as_str()), |ui| {
+                                    for s in &g.sessions {
+                                        ui.push_id(("sess", &s.id), |ui| {
+                                            if let Some(rename) = self
+                                                .rename_draft
+                                                .as_mut()
+                                                .filter(|r| !r.header && r.session.id == s.id)
+                                            {
+                                                let (rect, _) = ui.allocate_exact_size(
+                                                    egui::vec2(
+                                                        ui.available_width(),
+                                                        theme::SESSION_ROW_H,
+                                                    ),
+                                                    egui::Sense::hover(),
+                                                );
+                                                rename_result = crate::ui::session_rows::edit_title(
+                                                    ui,
+                                                    rect.shrink2(egui::vec2(1.0, 2.0)),
+                                                    egui::Id::new(("sidebar_rename", &s.id)),
+                                                    &mut rename.text,
+                                                    &mut rename.focus,
+                                                );
+                                                return;
+                                            }
                                             let selected =
                                                 cur_sid.as_deref() == Some(s.id.as_str());
-                                            // Only App store drives activity — not CLI TUI
-                                            let activity = if selected && self.pending_connect {
-                                                SessionActivity::Connecting
-                                            } else {
-                                                self.store.sidebar_activity(&s.id, selected, false)
-                                            };
-                                            let title = if s.title.is_empty() {
-                                                crate::i18n::t().untitled
-                                            } else {
-                                                s.title.as_str()
-                                            };
-                                            let meta = if !s.model.is_empty() {
-                                                Some(s.model.as_str())
-                                            } else {
-                                                None
-                                            };
-                                            let resp =
-                                                session_row(ui, title, meta, selected, activity);
-                                            if resp.clicked() {
+                                            let activity =
+                                                self.store.sidebar_activity(&s.id, selected, false);
+                                            let row = crate::ui::session_rows::row(
+                                                ui,
+                                                s,
+                                                selected,
+                                                activity,
+                                                self.unread_sessions.contains(&s.id),
+                                                false,
+                                                self.store.busy_session_id() != Some(s.id.as_str()),
+                                                now,
+                                            );
+                                            if row.open {
                                                 open_sess = Some(s.clone());
                                             }
-                                            resp.context_menu(|ui| {
-                                                glass::menu_contents(ui, |ui| {
-                                                    ui.set_min_width(150.0);
-                                                    if ui.button(crate::i18n::t().open).clicked() {
-                                                        open_sess = Some(s.clone());
-                                                        ui.close_menu();
-                                                    }
-                                                    if ui.button(crate::i18n::t().rename).clicked()
-                                                    {
-                                                        start_rename = Some(s.clone());
-                                                        ui.close_menu();
-                                                    }
-                                                    if ui.button(crate::i18n::t().archive).clicked()
-                                                    {
-                                                        do_archive = Some(s.clone());
-                                                        ui.close_menu();
-                                                    }
-                                                    ui.separator();
-                                                    if ui
-                                                        .add(
-                                                            egui::Button::new(
-                                                                RichText::new(
-                                                                    crate::i18n::t()
-                                                                        .delete_index_disk,
-                                                                )
-                                                                .color(theme::DANGER()),
-                                                            )
-                                                            .fill(Color32::TRANSPARENT),
-                                                        )
-                                                        .on_hover_text(
-                                                            crate::i18n::t().delete_index_disk_tip,
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        do_delete = Some(s.clone());
-                                                        ui.close_menu();
-                                                    }
-                                                })
-                                            });
+                                            if let Some(action) = row.action {
+                                                session_action = Some((s.clone(), action));
+                                            }
                                         });
                                     }
                                 });
@@ -3730,42 +3947,11 @@ impl GrokApp {
             }
         }
 
-        if let Some(s) = start_rename {
-            self.rename_draft = Some((s.clone(), s.title.clone()));
+        if let Some((session, action)) = session_action {
+            self.manage_session(&session, action, ctx);
         }
-        if let Some(s) = do_archive {
-            match archive_session(&s.id) {
-                Ok(()) => {
-                    if self.store.session_id() == Some(s.id.as_str()) {
-                        self.timeline.clear();
-                        self.timeline_layout.clear();
-                        self.context_estimate.set(None);
-                        self.store.set_session_id(None);
-                    }
-                    self.refresh_sessions();
-                    self.status = crate::i18n::archived_status(&s.title);
-                }
-                Err(e) => {
-                    self.error_banner = Some(crate::i18n::archive_failed_e(e));
-                }
-            }
-        }
-        if let Some(s) = do_delete {
-            match delete_from_app(&s.id, true) {
-                Ok(()) => {
-                    if self.store.session_id() == Some(s.id.as_str()) {
-                        self.timeline.clear();
-                        self.timeline_layout.clear();
-                        self.context_estimate.set(None);
-                        self.store.set_session_id(None);
-                    }
-                    self.refresh_sessions();
-                    self.status = crate::i18n::t().status_deleted.into();
-                }
-                Err(e) => {
-                    self.error_banner = Some(crate::i18n::delete_failed_e(e));
-                }
-            }
+        if let Some(save) = rename_result {
+            self.finish_rename(save);
         }
         if let Some(s) = open_sess {
             self.open_local_session(&s, ctx);
@@ -3827,7 +4013,7 @@ impl GrokApp {
         } else {
             (IconKind::Moon, labels.night_tip)
         };
-        if widgets::icon_btn(ui, icon, tip).clicked() {
+        if icons::rail_button(ui, icon, tip, false).clicked() {
             self.toggle_theme(ui.ctx());
         }
     }
@@ -3848,7 +4034,7 @@ impl GrokApp {
         } else {
             (IconKind::Sidebar, crate::i18n::t().show_sidebar)
         };
-        if widgets::icon_btn(ui, icon, tip).clicked() {
+        if icons::rail_button(ui, icon, tip, false).clicked() {
             self.toggle_sidebar(ui.ctx(), compact);
         }
     }
@@ -3864,14 +4050,14 @@ impl GrokApp {
         ui.add_space(INSET);
 
         if !chat && (compact || !sidebar_visible) {
-            if widgets::icon_btn(ui, IconKind::ArrowLeft, labels.back_to_chat).clicked() {
+            if icons::rail_button(ui, IconKind::ArrowLeft, labels.back_to_chat, false).clicked() {
                 self.return_to_chat(ui.ctx());
             }
         } else {
             self.sidebar_toggle(ui, sidebar_visible, compact);
         }
         let home = self.new_chat_draft.is_some();
-        let home_button = icons::icon_btn_selected(ui, IconKind::Home, labels.home, chat);
+        let home_button = icons::rail_button(ui, IconKind::Home, labels.home, chat);
         if home_button.clicked() {
             self.compact_sidebar_open = false;
             if !chat {
@@ -3880,7 +4066,7 @@ impl GrokApp {
                 self.begin_new_chat();
             }
         }
-        let logs_button = icons::icon_btn_selected(
+        let logs_button = icons::rail_button(
             ui,
             IconKind::Logs,
             labels.runtime_logs,
@@ -3889,8 +4075,15 @@ impl GrokApp {
         if logs_button.clicked() && workspace != Workspace::Logs {
             self.open_logs();
         }
+        if icons::rail_button(ui, IconKind::Usage, crate::ui::desktop::Action::Usage.label(),
+            workspace == Workspace::Usage).clicked()
+        {
+            self.open_usage(ui.ctx());
+        }
         if chat {
-            self.ui_rail_context(ui);
+            if self.ui_rail_context(ui).clicked() {
+                self.open_usage(ui.ctx());
+            }
         }
 
         let mut footer = ui.available_rect_before_wrap();
@@ -3900,7 +4093,7 @@ impl GrokApp {
                 .max_rect(footer)
                 .layout(Layout::bottom_up(Align::Center)),
             |ui| {
-                let settings_button = icons::icon_btn_selected(
+                let settings_button = icons::rail_button(
                     ui,
                     IconKind::Settings,
                     labels.settings,
@@ -3913,7 +4106,7 @@ impl GrokApp {
                         self.open_settings();
                     }
                 }
-                let help = icons::icon_btn_selected(
+                let help = icons::rail_button(
                     ui,
                     IconKind::Warning,
                     crate::ui::desktop::tr("Help & shortcuts (Ctrl+/)", "帮助与快捷键 (Ctrl+/)"),
@@ -3931,11 +4124,10 @@ impl GrokApp {
         );
     }
 
-    fn ui_rail_context(&self, ui: &mut Ui) {
+    fn ui_rail_context(&self, ui: &mut Ui) -> egui::Response {
         let labels = crate::i18n::t();
         let Some(max) = self.resolved_context_max().filter(|&max| max > 0) else {
-            context_meter(ui, 0, None, labels.context_waiting);
-            return;
+            return context_meter(ui, 0, None, labels.context_waiting);
         };
         let used = self
             .context_used
@@ -3960,7 +4152,7 @@ impl GrokApp {
             effort_label(&self.config.effort),
             &extra,
         );
-        context_meter(ui, used, Some(max), &tip);
+        context_meter(ui, used, Some(max), &tip)
     }
 
     fn process_status(&self) -> (&'static str, Color32) {
@@ -4176,11 +4368,13 @@ impl GrokApp {
         }
 
         // Display-only chip cleanup (never cancels the ACP turn)
-        self.heal_tool_display_only();
+        if self.visible_turn() {
+            self.heal_tool_display_only();
+        }
 
         // Stuck recovery banner — user decides; we do NOT auto session/cancel
         // (official ACP: only Client cancel notification ends a live turn early).
-        if self.store.busy() {
+        if self.visible_turn() {
             let idle = self
                 .store
                 .last_activity()
@@ -4329,7 +4523,7 @@ impl GrokApp {
             }
         } else {
             // No open stream — don't keep showing a stale drip buffer
-            if !self.store.busy() {
+            if !self.visible_turn() {
                 self.smooth_assistant.clear();
             }
         }
@@ -4342,7 +4536,7 @@ impl GrokApp {
                 if self.smooth_thought.target != *text {
                     self.smooth_thought.target = text.clone();
                 }
-                self.smooth_thought.active = self.store.busy() && self.config.smooth_stream;
+                self.smooth_thought.active = self.visible_turn() && self.config.smooth_stream;
             }
         }
         let smooth_changed = self.smooth_assistant.tick() || self.smooth_thought.tick();
@@ -4355,14 +4549,14 @@ impl GrokApp {
             && !self.smooth_assistant.is_caught_up()
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
-        } else if self.store.busy() {
+        } else if self.visible_turn() {
             // Light keepalive for stuck banner / live tool — not 60fps
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
 
         // Stick only on explicit jump / first paint at bottom — never fight user scroll.
         let stick =
-            scroll_to_bottom || (!empty && !self.chat_away_from_bottom && self.store.busy());
+            scroll_to_bottom || (!empty && !self.chat_away_from_bottom && self.visible_turn());
         let nav_gap = if view_w < 620.0 { 10.0 } else { 6.0 };
         if !empty {
             egui::TopBottomPanel::bottom("message_navigation")
@@ -4376,6 +4570,9 @@ impl GrokApp {
                     }
                 });
         }
+        let mut message_action = None;
+        let can_fork = self.store.session_id().is_some();
+        let can_retry = can_fork && !self.prompt_active();
         let scroll_out = ScrollArea::vertical()
             .id_salt("timeline")
             .stick_to_bottom(stick)
@@ -4395,22 +4592,16 @@ impl GrokApp {
 
                         self.ui_announcement_banner(ui);
 
-                        // Stable turn status strip — pure store projection
-                        let mut phase = self.store.turn_phase();
-                        if phase == TurnPhase::Idle
-                            && self.store.busy()
-                            && self.smooth_assistant.active
-                        {
-                            phase = TurnPhase::Generating;
+                        if self.visible_turn() {
+                            let elapsed = self.store.busy_since().map(|t| t.elapsed().as_secs());
+                            chat_view::render_turn_status(
+                                ui,
+                                content_w,
+                                self.store.turn_phase(),
+                                self.store.live_tool(),
+                                elapsed,
+                            );
                         }
-                        let elapsed = self.store.busy_since().map(|t| t.elapsed().as_secs());
-                        chat_view::render_turn_status(
-                            ui,
-                            content_w,
-                            phase,
-                            self.store.live_tool(),
-                            elapsed,
-                        );
 
                         // Only expose the drip buffer of the open assistant.
                         let display_assistant = if self.config.smooth_stream
@@ -4452,6 +4643,10 @@ impl GrokApp {
                             self.store.open_assistant_id(),
                             self.config.show_thoughts,
                             self.config.expand_tools,
+                            theme::reduced_motion(ui.ctx()),
+                            can_retry,
+                            can_fork,
+                            |action, id| message_action = Some((action, id.to_owned())),
                             &mut self.show_all_history,
                             identity,
                             scroll_to_item.as_deref(),
@@ -4480,6 +4675,9 @@ impl GrokApp {
             }
         }
 
+        if let Some((action, id)) = message_action {
+            self.message_action(ctx, action, id);
+        }
         if let Some(s) = suggestion {
             self.input = s;
             self.input_focus_request = true;
@@ -4535,73 +4733,6 @@ impl GrokApp {
                     });
             },
         );
-    }
-
-    fn ui_rename_dialog(&mut self, ctx: &egui::Context) {
-        let Some((sess, draft)) = self.rename_draft.clone() else {
-            return;
-        };
-        let mut open = true;
-        let mut draft = draft;
-        let mut save = false;
-        let mut cancel = false;
-        egui::Window::new(crate::i18n::t().rename_session)
-            .id(egui::Id::new("win_rename_session"))
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .open(&mut open)
-            .show_glass(ctx, GlassFrame::MENU.frame(false, 0.0), |ui| {
-                ui.set_min_width(360.0);
-                ui.label(
-                    RichText::new(crate::i18n::t().session_title)
-                        .size(12.0)
-                        .color(theme::TEXT_3()),
-                );
-                ui.add_space(4.0);
-                let te = ui.add(
-                    TextEdit::singleline(&mut draft)
-                        .desired_width(340.0)
-                        .hint_text(crate::i18n::t().title_hint),
-                );
-                te.request_focus();
-                if te.lost_focus()
-                    && ui.input(|i| i.key_pressed(Key::Enter))
-                    && !draft.trim().is_empty()
-                {
-                    save = true;
-                }
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    if primary_button(ui, crate::i18n::t().save, !draft.trim().is_empty()).clicked()
-                    {
-                        save = true;
-                    }
-                    if ghost_button(ui, crate::i18n::t().cancel).clicked() {
-                        cancel = true;
-                    }
-                });
-            });
-        if !open || cancel {
-            self.rename_draft = None;
-            return;
-        }
-        self.rename_draft = Some((sess.clone(), draft.clone()));
-        if save {
-            // Index is source of truth; disk summary is best-effort
-            let title = draft.trim();
-            match rename_in_index(&sess.id, title) {
-                Ok(()) => {
-                    let _ = rename_session(&sess.summary_path, title);
-                    self.rename_draft = None;
-                    self.refresh_sessions();
-                    self.status = crate::i18n::t().status_renamed.into();
-                }
-                Err(e) => {
-                    self.error_banner = Some(crate::i18n::rename_failed_e(e));
-                }
-            }
-        }
     }
 
     fn ui_archive_panel(&mut self, ctx: &egui::Context) {
@@ -4716,28 +4847,13 @@ impl GrokApp {
                 },
             );
         if let Some(id) = restore_id {
-            match restore_session(&id) {
-                Ok(()) => {
-                    self.status = crate::i18n::t().status_restored.into();
-                    self.archived_sessions = list_archived_sessions();
-                    self.reload_local_sessions();
-                }
-                Err(e) => self.error_banner = Some(crate::i18n::restore_failed_e(e)),
+            if let Some(session) = rows.iter().find(|session| session.id == id) {
+                self.manage_session(session, crate::ui::session_rows::Action::Restore, ctx);
             }
         }
         if let Some(id) = delete_id {
-            match delete_from_app(&id, true) {
-                Ok(()) => {
-                    self.status = crate::i18n::t().status_deleted_archive.into();
-                    self.archived_sessions = list_archived_sessions();
-                    if self.store.session_id() == Some(id.as_str()) {
-                        self.timeline.clear();
-                        self.timeline_layout.clear();
-                        self.context_estimate.set(None);
-                        self.store.set_session_id(None);
-                    }
-                }
-                Err(e) => self.error_banner = Some(crate::i18n::delete_failed_e(e)),
+            if let Some(session) = rows.iter().find(|session| session.id == id) {
+                self.manage_session(session, crate::ui::session_rows::Action::Delete, ctx);
             }
         }
         if !open || close_btn {
@@ -5008,7 +5124,7 @@ impl GrokApp {
             // Apply immediately only when the ACP process is bound to the
             // session visible in the UI. Otherwise the next exact session
             // load/new applies the preference without touching another chat.
-            let selected = self.store.session_id_owned();
+            let selected = self.selected_agent_id().map(str::to_owned);
             let bound = client.session_id();
             if selected == bound {
                 let event_tx = self.event_tx.clone();
@@ -5109,19 +5225,6 @@ impl GrokApp {
             }
         }
         self.slash_selected = 0;
-    }
-
-    fn request_usage_refresh(&mut self, ctx: &egui::Context) {
-        if !self.store.is_connected() {
-            self.error_banner = Some(crate::i18n::t().err_not_connected.into());
-            return;
-        }
-        if self.prompt_active() {
-            self.error_banner = Some(crate::i18n::t().err_busy.into());
-            return;
-        }
-        self.input = "/usage".into();
-        self.send_prompt(ctx);
     }
 
     fn submit_user_question(&mut self, outcome: &str, ctx: &egui::Context) {
@@ -5232,19 +5335,10 @@ impl GrokApp {
         self.touch_activity();
     }
 
-    /// Resolve on-disk session dir for current ACP session.
-    fn current_session_dir(&self) -> Option<std::path::PathBuf> {
-        let sid = self.store.session_id()?;
-        if let Some(s) = self.local_sessions.iter().find(|s| s.id == sid) {
-            if s.path.is_dir() {
-                return Some(s.path.clone());
-            }
-        }
-        crate::local::app_index::find_cli_session_dir_public(sid)
-    }
-
     fn ui_composer(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        self.handle_file_drops(ctx);
+        if ui.is_enabled() {
+            self.handle_file_drops(ctx);
+        }
 
         let draft_mode = self.new_chat_draft.is_some();
         let draft_cwd_valid = self
@@ -5255,14 +5349,23 @@ impl GrokApp {
             })
             .unwrap_or(true);
         let prompt_active = self.prompt_active();
+        let stop_available =
+            self.visible_turn() || (self.background_turn.is_none() && prompt_active);
+        let send_tip = if self.background_turn.is_some() {
+            crate::ui::desktop::tr("Another conversation is generating", "另一个会话正在生成")
+        } else {
+            crate::i18n::t().send_tip
+        };
         let cycle_mode_shortcut =
             ctx.input_mut(|input| input.consume_key(Modifiers::SHIFT, Key::Tab));
         let can_send = !prompt_active
             && self.store.is_connected()
             && draft_cwd_valid
-            && (!self.input.trim().is_empty() || !self.pending_images.is_empty());
+            && (!self.input.trim().is_empty()
+                || !self.pending_images.is_empty()
+                || !self.pending_files.is_empty());
 
-        let pending_count = self.pending_images.len();
+        let pending_count = self.pending_images.len() + self.pending_files.len();
         let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
         let mut picked_model: Option<String> = None;
         let mut picked_effort: Option<String> = None;
@@ -5272,6 +5375,7 @@ impl GrokApp {
             None
         };
         let mut attach_requested = false;
+        let mut file_attach_requested = false;
         let mut generate_requested = false;
         let mut paste_requested = false;
         let mut workspace_choice: Option<String> = None;
@@ -5336,15 +5440,6 @@ impl GrokApp {
             .inner_margin(Margin::symmetric(14, 10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-
-                if hovering_files {
-                    ui.label(
-                        RichText::new(crate::i18n::t().drop_to_attach)
-                            .size(12.5)
-                            .color(theme::ACCENT()),
-                    );
-                    ui.add_space(theme::SPACE_XS);
-                }
 
                 // A new chat stays a local draft. Its project selector lives in
                 // the composer and does not create an ACP session by itself.
@@ -5546,6 +5641,15 @@ impl GrokApp {
                                     self.pending_images.retain(|x| x.id != id);
                                     self.thumb_textures.remove(&id);
                                 }
+                                let mut remove_file = None;
+                                for (index, file) in self.pending_files.iter().enumerate() {
+                                    if crate::ui::file_context::chip(ui, file, true) {
+                                        remove_file = Some(index);
+                                    }
+                                }
+                                if let Some(index) = remove_file {
+                                    self.pending_files.remove(index);
+                                }
                             });
                         });
                     ui.add_space(theme::SPACE_SM);
@@ -5567,8 +5671,27 @@ impl GrokApp {
                 // Layout rows: at least 2; content-driven (ScrollArea clips outer height).
                 let desired_rows = line_count.clamp(2, 200);
 
+                let cursor = egui::text_edit::TextEditState::load(ctx, input_id)
+                    .and_then(|state| state.cursor.char_range())
+                    .filter(|range| range.primary.index == range.secondary.index)
+                    .map(|range| range.primary.index);
+                self.file_completion.sync(
+                    ctx,
+                    std::path::Path::new(&project_path),
+                    &self.input,
+                    cursor.filter(|_| {
+                        ui.is_enabled()
+                            && (ctx.memory(|memory| memory.has_focus(input_id))
+                                || self.file_completion.interacting(ctx))
+                    }),
+                );
+                let (file_accept, file_pick) = self.file_completion.keys(ctx);
+                if let Some((range, path)) = file_pick {
+                    self.accept_file_mention(ctx, input_id, range, &path);
+                }
                 let te = TextEdit::multiline(&mut self.input)
                     .id(input_id)
+                    .lock_focus(self.file_completion.is_active())
                     .desired_width(f32::INFINITY)
                     .desired_rows(desired_rows)
                     .frame(false)
@@ -5583,17 +5706,52 @@ impl GrokApp {
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
-                        ui.add(te)
-                    })
-                    .inner;
+                        te.show(ui)
+                    });
+                let anchor = resp.inner_rect;
+                let output = resp.inner;
+                let resp = output.response;
 
                 if self.input_focus_request {
                     resp.request_focus();
                     self.input_focus_request = false;
                 }
-                // Don't send on Enter while slash palette is open (handled above)
+                let cursor = output
+                    .cursor_range
+                    .filter(|range| range.is_empty())
+                    .map(|range| range.primary.ccursor.index);
+                if resp.has_focus() || self.file_completion.is_active() {
+                    self.file_completion.sync(
+                        ctx,
+                        std::path::Path::new(&project_path),
+                        &self.input,
+                        cursor
+                            .filter(|_| resp.has_focus() || self.file_completion.interacting(ctx)),
+                    );
+                }
+                if self.file_completion.is_active() {
+                    ctx.memory_mut(|memory| {
+                        memory.set_focus_lock_filter(
+                            input_id,
+                            egui::EventFilter {
+                                tab: true,
+                                horizontal_arrows: true,
+                                vertical_arrows: true,
+                                escape: true,
+                            },
+                        );
+                    });
+                }
+                if let Some((range, path)) = self.file_completion.show(ctx, anchor) {
+                    self.accept_file_mention(ctx, input_id, range, &path);
+                }
+                // Don't send on Enter when a palette consumed it.
                 let slash_open = slash::slash_filter(&self.input).is_some();
-                if resp.has_focus() && !slash_open {
+                if resp.has_focus()
+                    && !slash_open
+                    && !file_accept
+                    && !self.file_completion.is_active()
+                {
                     let want_send = ctx.input(|i| {
                         if !i.key_pressed(Key::Enter) {
                             return false;
@@ -5626,49 +5784,40 @@ impl GrokApp {
                     let add_response =
                         widgets::icon_btn(ui, IconKind::Plus, crate::i18n::t().attach_tip);
                     let add_popup_id = ui.make_persistent_id("composer_add_actions");
-                    if add_response.clicked() {
-                        ui.memory_mut(|memory| memory.toggle_popup(add_popup_id));
-                    }
-                    egui::popup::popup_above_or_below_widget(
+                    use crate::ui::desktop::tr;
+                    match dropdown::show(
                         ui,
                         add_popup_id,
                         &add_response,
-                        egui::AboveOrBelow::Above,
-                        egui::popup::PopupCloseBehavior::CloseOnClickOutside,
+                        dropdown::Placement::Vertical(egui::AboveOrBelow::Above, Align::Min),
+                        210.0,
                         |ui| {
-                            glass::menu_contents(ui, |ui| {
-                                ui.set_min_width(190.0);
-                                ui.visuals_mut().widgets.inactive.bg_fill = Color32::TRANSPARENT;
-                                ui.visuals_mut().widgets.inactive.weak_bg_fill =
-                                    Color32::TRANSPARENT;
-                                ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
-                                if ui
-                                    .button(
-                                        crate::i18n::t()
-                                            .attach_tip
-                                            .split('·')
-                                            .next()
-                                            .unwrap_or(crate::i18n::t().attach_tip)
-                                            .trim(),
-                                    )
+                            [
+                                (0, tr("Add files", "添加文件"), IconKind::Paperclip, true),
+                                (1, tr("Add images", "添加图片"), IconKind::Book, true),
+                                (
+                                    2,
+                                    crate::i18n::t().paste_image,
+                                    IconKind::Copy,
+                                    self.clipboard_image_ready,
+                                ),
+                                (3, crate::i18n::t().generate_image, IconKind::Compass, true),
+                            ]
+                            .into_iter()
+                            .filter(|entry| entry.3)
+                            .find_map(|(action, label, icon, _)| {
+                                dropdown::row(ui, label, Some(icon), false, false, true)
                                     .clicked()
-                                {
-                                    attach_requested = true;
-                                    ui.memory_mut(|memory| memory.close_popup());
-                                }
-                                if self.clipboard_image_ready
-                                    && ui.button(crate::i18n::t().paste_image).clicked()
-                                {
-                                    paste_requested = true;
-                                    ui.memory_mut(|memory| memory.close_popup());
-                                }
-                                if ui.button(crate::i18n::t().generate_image).clicked() {
-                                    generate_requested = true;
-                                    ui.memory_mut(|memory| memory.close_popup());
-                                }
+                                    .then_some(action)
                             })
                         },
-                    );
+                    ) {
+                        Some(0) => file_attach_requested = true,
+                        Some(1) => attach_requested = true,
+                        Some(2) => paste_requested = true,
+                        Some(3) => generate_requested = true,
+                        _ => {}
+                    }
 
                     if pending_count != 0 {
                         ui.label(
@@ -5678,7 +5827,7 @@ impl GrokApp {
                         );
                     }
 
-                    // Usage chip (context + /usage refresh)
+                    // Keep the context meter on the rail and make the Composer label a direct link.
                     let usage_label = match (self.context_used, self.context_max) {
                         (Some(u), Some(m)) if m > 0 => {
                             format!("{}%", ((u as f64 / m as f64) * 100.0).round() as u64)
@@ -5697,7 +5846,7 @@ impl GrokApp {
                         format!("{} · {}", crate::i18n::t().usage_chip, self.context_label())
                     }));
                     if usage_resp.clicked() {
-                        self.request_usage_refresh(ctx);
+                        self.open_usage(ctx);
                     }
 
                     let current_mode = self.config.agent_mode();
@@ -5756,7 +5905,7 @@ impl GrokApp {
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let send_size = 38.0;
-                        if prompt_active {
+                        if stop_available {
                             let (stop_rect, stop_response) = ui.allocate_exact_size(
                                 egui::vec2(send_size, send_size),
                                 egui::Sense::click(),
@@ -5813,7 +5962,7 @@ impl GrokApp {
                                         egui::WidgetInfo::labeled(
                                             egui::WidgetType::Button,
                                             can_send,
-                                            crate::i18n::t().send_tip,
+                                            send_tip,
                                         )
                                     });
                                     let shown = glass::control(ui, &response, rect);
@@ -5838,9 +5987,9 @@ impl GrokApp {
                             }
                             if can_send {
                                 r.on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .on_hover_text(crate::i18n::t().send_tip);
+                                    .on_hover_text(send_tip);
                             } else {
-                                r.on_disabled_hover_text(crate::i18n::t().send_tip);
+                                r.on_disabled_hover_text(send_tip);
                             }
                         }
 
@@ -5883,6 +6032,7 @@ impl GrokApp {
                             },
                         );
 
+                        self.ui_provider_quick_switch(ui);
                         let model_id = ui.make_persistent_id("composer_model");
                         let model_trigger = dropdown::trigger(
                             ui,
@@ -5904,17 +6054,7 @@ impl GrokApp {
                             220.0,
                             |ui| {
                                 dropdown::heading(ui, crate::i18n::t().model);
-                                let model_choices: Vec<String> = if self.live_model_ids.is_empty() {
-                                    MODELS.iter().map(|s| (*s).to_string()).collect()
-                                } else {
-                                    let mut ids = self.live_model_ids.clone();
-                                    if !self.config.model.trim().is_empty()
-                                        && !ids.iter().any(|m| m == &self.config.model)
-                                    {
-                                        ids.insert(0, self.config.model.clone());
-                                    }
-                                    ids
-                                };
+                                let model_choices = self.picker_models();
                                 let mut choice = None;
                                 for model in model_choices {
                                     if dropdown::row(
@@ -5951,6 +6091,9 @@ impl GrokApp {
                 self.input_focus_request = true;
             }
         }
+        if file_attach_requested {
+            self.pick_context_files();
+        }
         if attach_requested {
             self.pick_image_files();
         }
@@ -5969,26 +6112,63 @@ impl GrokApp {
             self.set_agent_mode(mode, ctx);
         }
 
-        let reconnect = self.store.is_connected() || self.store.is_connecting();
-        if let Some(model) = picked_model {
-            if model != self.config.model {
-                self.config.model = model;
-                crate::models_cache::invalidate_models_cache();
-                self.context_max = crate::models_cache::context_window_for(&self.config.model);
-                self.context_used = None;
-                let _ = self.config.save();
-                if reconnect {
-                    self.connect_agent(ctx);
-                }
-            }
+        self.update_agent_selection(ctx, picked_model, picked_effort);
+    }
+
+    fn picker_models(&self) -> Vec<String> {
+        if let Some(provider) = self.providers.current() {
+            return provider.models.iter().map(|m| m.name.clone()).collect();
         }
-        if let Some(effort) = picked_effort {
-            if effort != normalize_effort(&self.config.effort) {
-                self.config.effort = effort;
-                let _ = self.config.save();
-                if reconnect {
-                    self.connect_agent(ctx);
+        let mut models: Vec<_> = if self.live_model_ids.is_empty() {
+            MODELS.iter().map(|model| (*model).to_owned()).collect()
+        } else {
+            self.live_model_ids.clone()
+        };
+        if !self.config.model.trim().is_empty() && !models.contains(&self.config.model) {
+            models.insert(0, self.config.model.clone());
+        }
+        models
+    }
+
+    fn update_agent_selection(
+        &mut self,
+        ctx: &egui::Context,
+        model: Option<String>,
+        effort: Option<String>,
+    ) {
+        let mut changed = false;
+        if let Some(model) = model.filter(|model| model != &self.config.model) {
+            if self.providers.current().is_some() {
+                let mut next = self.providers.clone();
+                let current = next.entries.iter_mut().find(|p| p.id == next.active).unwrap();
+                if !current.models.iter().any(|entry| entry.name == model) {
+                    return;
                 }
+                current.model.clone_from(&model);
+                if let Err(err) = next.save() {
+                    self.error_banner = Some(err.to_string());
+                    return;
+                }
+                self.providers = next;
+            }
+            self.config.model = model;
+            self.settings.model.clone_from(&self.config.model);
+            crate::models_cache::invalidate_models_cache();
+            self.context_max = crate::models_cache::context_window_for(&self.config.model);
+            self.context_used = None;
+            changed = true;
+        }
+        if let Some(effort) =
+            effort.filter(|effort| effort != normalize_effort(&self.config.effort))
+        {
+            self.config.effort = effort;
+            self.settings.effort.clone_from(&self.config.effort);
+            changed = true;
+        }
+        if changed {
+            let _ = self.config.save();
+            if self.store.is_connected() || self.store.is_connecting() {
+                self.connect_agent(ctx);
             }
         }
     }
@@ -6816,7 +6996,9 @@ impl eframe::App for GrokApp {
         }
 
         self.poll_events(ctx);
-        self.heal_tool_display_only();
+        if self.visible_turn() {
+            self.heal_tool_display_only();
+        }
         self.reconcile_idle_display();
         self.poll_install(ctx);
         self.poll_login(ctx);
@@ -6938,6 +7120,7 @@ impl eframe::App for GrokApp {
                                     false
                                 }
                                 Workspace::Logs => self.logs.nav(ui, !compact),
+                                Workspace::Usage => self.usage_page.nav(ui, !compact),
                                 Workspace::Help => {
                                     crate::ui::help::nav(ui, &mut self.help_tab, !compact)
                                 }
@@ -6998,12 +7181,22 @@ impl eframe::App for GrokApp {
                     self.ambient.suspend();
                 }
                 match workspace {
-                    Workspace::Chat => self.ui_main(ui, ctx, compact && sidebar_blend > 0.0),
+                    Workspace::Chat => {
+                        let drawer_open = compact && sidebar_blend > 0.0;
+                        self.ui_main(ui, ctx, drawer_open);
+                        if !drawer_open
+                            && !self.onboarding_open
+                            && ctx.input(|input| !input.raw.hovered_files.is_empty())
+                        {
+                            crate::ui::file_context::drop_overlay(ui, canvas);
+                        }
+                    }
                     Workspace::Logs => {
                         self.logs
                             .page(ui, self.store.is_connected(), self.store.is_connecting())
                     }
                     Workspace::Help => self.ui_help(ui, compact),
+                    Workspace::Usage => self.ui_usage(ui),
                     Workspace::Settings => {
                         ui.set_opacity(0.88 + settings_blend * 0.12);
                         self.handle_settings_ui(ui);
@@ -7067,15 +7260,18 @@ impl eframe::App for GrokApp {
 
         #[cfg(not(windows))]
         crate::ui::desktop::resize_rim(ctx, screen);
-        self.ui_permission_modal(ctx);
-        self.ui_user_question_modal(ctx);
+        if self.background_turn.is_none() && self.workspace == Workspace::Chat {
+            self.ui_permission_modal(ctx);
+            self.ui_user_question_modal(ctx);
+        }
         self.ui_update_modal(ctx);
         self.ui_update_badge(ctx);
-        self.ui_rename_dialog(ctx);
         self.ui_archive_panel(ctx);
         self.ui_import_panel(ctx);
         self.ui_image_generation(ctx);
         self.ui_share(ctx);
+        self.ui_message_edit(ctx);
+        self.ui_action_feedback(ctx);
         self.ui_image_preview(ctx);
         self.ui_onboarding(ctx);
         glass::paint_menus(ctx);
