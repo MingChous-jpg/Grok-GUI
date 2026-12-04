@@ -1,18 +1,10 @@
 # Screenshots
 
-Product screenshots used in README, Chinese docs, and the landing page (`preview/`).
+The English and Chinese READMEs and the project website share the WebP screenshots in [`preview/assets/screenshots/`](../../preview/assets/screenshots/).
 
 | File | Description |
-|------|-------------|
-| `home-en.png` | English UI, light mode, empty chat + suggestion chips |
-| `home-zh.png` | Chinese UI, light mode, empty chat + suggestion chips |
+| --- | --- |
+| `workspace-dark.webp` | Current workspace in dark mode |
+| `workspace-light.webp` | Current workspace in light mode |
 
-## Landing page
-
-Copies also live at `preview/assets/screenshots/` for GitHub Pages (self-contained site).
-
-When you replace a shot:
-
-1. Update `docs/screenshots/*.png`
-2. Copy to `preview/assets/screenshots/`
-3. Commit both so docs + site stay in sync
+Replace the two files together so the documents and the website stay in sync. The `home-en.png` and `home-zh.png` images remain available at their existing paths for older links.

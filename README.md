@@ -1,61 +1,67 @@
-<p align="center">
-  <img src="assets/icon.png" alt="" width="72" height="72">
-</p>
+<div align="center">
+  <img src="assets/icon.png" width="88" height="88" alt="">
+  <h1>Grok GUI</h1>
+  <p><strong>A desktop workspace for Grok Build</strong></p>
+  <p>Manage project chats, review your agent’s code changes, and track API usage in one window.</p>
+  <p>
+    <strong><a href="https://github.com/MingChous-jpg/Grok-GUI/releases/latest">Download Grok GUI</a></strong>
+    · <a href="https://mingchous-jpg.github.io/Grok-GUI/?lang=en">Website</a>
+    · <a href="docs/zh/README.md">简体中文</a>
+  </p>
+  <p><sub>Windows x64 · macOS Apple Silicon · MIT</sub></p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="preview/assets/screenshots/workspace-dark.webp">
+    <img src="preview/assets/screenshots/workspace-light.webp" width="920" alt="Grok GUI workspace with its project sidebar, global search, and chat composer">
+  </picture>
+</div>
 
-# Grok GUI
-
-An unofficial desktop client for Grok Build. Open a project, chat with the coding agent, and follow its plans and tool calls in one window.
-
-**English** · [简体中文](docs/zh/README.md)
-
-**[Download](https://github.com/MingChous-jpg/Grok-GUI/releases/latest)** · [Website](https://mingchous-jpg.github.io/Grok-GUI/) · [Report an issue](https://github.com/MingChous-jpg/Grok-GUI/issues)
+[Download](#download) · [Quick start](#quick-start) · [Features](#features) · [Shortcuts](#keyboard-shortcuts) · [Build from source](#build-from-source)
 
 ## Download
 
-Pick the asset for your system. Each download has a matching `.sha256` file. [Latest release](https://github.com/MingChous-jpg/Grok-GUI/releases/latest)
+Find the builds and their SHA-256 checksums on the [latest release page](https://github.com/MingChous-jpg/Grok-GUI/releases/latest).
 
-| Platform | Release asset | How to open it |
+| Platform | Choose this file | How to run it |
 | --- | --- | --- |
 | Windows x64 · Installer | `GrokDesktop-Setup-*-windows-x64.exe` | Run Setup, approve the Windows admin prompt, then open **Grok GUI** from Start. |
-| Windows x64 · Portable | `GrokDesktop-*-windows-x64.exe` | Run the downloaded executable directly. |
-| macOS · Apple Silicon | `GrokDesktop-*-macos-aarch64` | Make the downloaded binary executable with `chmod +x`, then run it from Terminal. |
+| Windows x64 · Portable | `GrokDesktop-*-windows-x64.exe` | Run the executable directly. |
+| macOS · Apple Silicon | `GrokDesktop-*-macos-aarch64` | Make the binary executable with `chmod +x`, then run it from Terminal. |
 
-If you installed an earlier Grok Desktop build, install Grok GUI from this release page once. The updated client checks this repository for future releases.
+If you have an older Grok Desktop installation, run the latest Windows installer once to upgrade in place.
 
-## Connect and start a chat
+## Quick start
 
-1. **Install Grok Build CLI.** If you already have `grok`, reuse it. Otherwise, select **Install Grok CLI** in Windows Setup or use the official install guide. [Grok Build CLI installation](https://github.com/xai-org/grok-build#installing-the-released-binary)
-2. **Sign in.** Run `grok login` in a terminal and finish the sign-in flow. For an API key setup, set `XAI_API_KEY` in the environment that launches Grok GUI.
-3. **Pick a project and start chatting.** Open Grok GUI, choose a project folder from the composer, then select a model and send your first message.
+1. **Get Grok Build CLI.** Reuse an existing `grok` installation, select **Install Grok CLI** in Windows Setup, or follow the [official CLI installation guide](https://github.com/xai-org/grok-build#installing-the-released-binary).
+2. **Choose how to connect.** Select **Sign in to Grok CLI** to sign in through your browser, or select **Configure API key** to use an API provider without a Grok account. Edit providers later in **Settings → API configuration**.
+3. **Open a project.** Pick a project folder and model in the composer, then send your first message.
 
-If the app cannot find `grok`, set its executable path under **Settings → Agent** and choose **Save & reconnect**. To reconnect later, open **Connect / reconnect** from the title-bar status indicator. Use `Ctrl+L` to inspect connection errors in **Runtime logs**.
+If the app cannot find `grok`, set its path in **Settings → Agent**. To retry a connection, use the status menu in the top bar. Press `Ctrl+L` to see the error in **Runtime logs**.
 
-## What you can do
+## Features
 
-- **Work across projects.** Group chats by project folder, import existing CLI sessions, or search for chats, projects, and actions from the title bar.
-- **Follow the agent as it works.** Read streaming replies, browse Markdown tables and code blocks, and expand plans, reasoning, and tool calls. Choose the model, reasoning effort, and permission mode from the composer.
-- **Work with images.** Attach or drag in images for a chat. Grok Imagine generation is available through the xAI Images API and uses a separate API key or the `XAI_API_KEY` supplied at launch.
-- **Make the workspace your own.** Resize the project sidebar, switch between English and Simplified Chinese, and choose light, dark, or system appearance. Light mode offers a water caustics effect and dark mode a moonlight glow. You can turn the effects off or freeze them with reduced motion.
-- **Inspect the local agent.** Reconnect or disconnect from the title bar, filter and copy runtime logs, or open the built-in Help page for connection steps and shortcuts.
+| Workspace | What you can do |
+| --- | --- |
+| **Projects and chats** | Search projects, chats, and actions with `Ctrl+K`. Import CLI sessions, manage pinned and archived chats, and keep drafts and attachments separate across chats. |
+| **Code review** | Follow streaming replies and tool timelines, review line-by-line diffs, retry or branch from a message, and export conversations as Markdown. |
+| **Providers and usage** | Configure API providers and optional upstream model sync. Choose the model and its supported reasoning levels in the composer. Track requests, tokens, and estimated costs by model or provider. |
+| **Files and images** | Attach or drag in files and images. Generate images with Grok Imagine using an xAI API key. |
+| **Appearance** | Resize the project sidebar and switch between light, dark, or system appearance. Use water caustics in light mode or moonlight in dark mode. Turn ambient light off or freeze it using **Reduced motion**. |
 
 ## Keyboard shortcuts
 
 | Action | Shortcut |
 | --- | --- |
 | Search chats, projects, and actions | `Ctrl+K` or `Ctrl+F` |
-| Move through search results and open one | `↑` / `↓`, then `Enter` |
-| Start a chat | `Ctrl+N` |
-| Toggle the project sidebar | `Ctrl+B` |
-| Open Runtime logs | `Ctrl+L` |
-| Open Settings | `Ctrl+,` |
-| Open Help | `Ctrl+/` or `F1` |
-| Increase, decrease, or reset UI text size | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` |
+| Choose a search result | `↑` / `↓`, then `Enter` |
+| New chat / Toggle sidebar | `Ctrl+N` / `Ctrl+B` |
+| Runtime logs / Settings / Help | `Ctrl+L` / `Ctrl+,` / `Ctrl+/` or `F1` |
+| Zoom in, out, or reset | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` |
 | Dismiss a popover, stop a reply, or return to chat | `Esc` |
 | Send a message | `Enter` or `Ctrl+Enter`, as set in Settings |
 
 ## Build from source
 
-Use these commands with Git and a stable Rust toolchain installed.
+With Git and a stable Rust toolchain installed, run:
 
 ```sh
 git clone https://github.com/MingChous-jpg/Grok-GUI.git
@@ -65,10 +71,8 @@ cargo test --locked
 cargo build --locked --release --bin GrokDesktop
 ```
 
-The release executable is `target/release/GrokDesktop` (`GrokDesktop.exe` on Windows). On Windows, run `.\packaging\build-setup.ps1` with Inno Setup 6 available to build the installer. [Release guide](docs/RELEASE.md)
+The binary is `target/release/GrokDesktop` (`GrokDesktop.exe` on Windows). Windows builds can be packaged with Inno Setup 6 and `./packaging/build-setup.ps1`. [Release guide](docs/RELEASE.md)
 
-Grok GUI starts the local `grok agent stdio` process and communicates over the Agent Client Protocol (ACP). CLI sign-in stays with Grok Build, while desktop settings have their own config file. [Configuration reference](docs/CONFIGURATION.md)
+Grok GUI is an unofficial client that connects to the local `grok agent stdio` process over Agent Client Protocol (ACP). CLI sign-in is handled by Grok Build. [Configuration reference](docs/CONFIGURATION.md)
 
-## License
-
-Grok GUI is a community project maintained by `MingChous-jpg` and distributed under the MIT license. [LICENSE](LICENSE)
+[Source](https://github.com/MingChous-jpg/Grok-GUI) · [Changelog](CHANGELOG.md) · [Report an issue](https://github.com/MingChous-jpg/Grok-GUI/issues) · [MIT license](LICENSE)
