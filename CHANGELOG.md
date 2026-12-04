@@ -2,6 +2,28 @@
 
 All notable changes to **Grok GUI** (`MingChous-jpg/Grok-GUI`) are documented here.
 
+## [0.3.4] — 2026-12-04
+
+- Align the model name and provider badge in the composer.
+- Display user messages as right-aligned rounded bubbles without avatars. Short messages fit their text and long messages wrap. Edit, copy, and fork actions remain available.
+- Respect the auto-connect preference at startup and during scheduled CLI readiness checks. Manual connect and disconnect remain available.
+- Center the Chinese welcome heading and keep the Usage chart’s legend markers with their labels in narrow windows.
+
+## [0.3.3] — 2026-12-03
+
+- Keep the Settings sidebar visible and move API configuration into Settings. Providers can opt in to syncing upstream models.
+- Estimate supported Grok requests using official token rates and the provider multiplier.
+- Fix the Usage page freezing and the Windows tray Quit action.
+- Use each Grok model's supported reasoning levels automatically. The thinking-depth picker now lives at the bottom of the model menu, with the default model behavior selected automatically.
+
+## [0.3.2] — 2026-12-03
+- Fixed the first-run sign-in guide becoming dim and unclickable after clicking outside the card. Login errors now appear inside the guide.
+- Use the Windows manual proxy for browser sign-in and reconnect after Grok CLI saves the new credentials.
+- Set up and connect to an API provider directly from the welcome screen without a Grok account.
+- Fix sending and resuming conversations in Always Approve and Auto mode with Grok CLI 1.0.100.
+- Show temporary provider outages with their HTTP status and identify the failed CLI operation for other request errors.
+- Expanded the Usage detail table to fill the card, added right padding to the cost column, and centered the responsive heatmap grid in the 30-day and month views.
+
 ## [0.3.1] — 2026-12-03
 
 - Read balances, quotas, and billing multipliers from compatible providers, including Sub2API and New API. Show the source and retain local estimates when upstream data is unavailable.

@@ -37,8 +37,9 @@ pub enum PageAction {
 }
 
 impl Page {
-    pub fn nav(&mut self, ui: &mut Ui, back: bool) -> bool {
-        workspace_nav(ui, "usage_nav", back, |ui| {
+    pub fn nav(&mut self, ui: &mut Ui, back: bool) -> (bool, bool) {
+        let mut manage = false;
+        let back = workspace_nav(ui, "usage_nav", back, |ui| {
             if widgets::settings_nav_row(
                 ui,
                 IconKind::Usage,
@@ -63,23 +64,21 @@ impl Page {
                 ui,
                 IconKind::Sliders,
                 tr("Manage providers", "管理供应商"),
-                self.view == 2,
+                false,
             )
             .clicked()
             {
-                self.view = 2;
+                manage = true;
             }
             ui.add_space(12.0);
             if widgets::settings_nav_row(ui, IconKind::Code, tr("Demo data", "演示数据"), self.demo)
                 .clicked()
             {
-                if self.view == 2 {
-                    self.view = 0;
-                }
                 self.demo = !self.demo;
                 self.request_page = 0;
             }
-        })
+        });
+        (back, manage)
     }
 
     pub fn invalidate(&mut self) {
@@ -87,18 +86,11 @@ impl Page {
         self.credits = None;
     }
 
-    pub fn show_providers(&mut self) {
-        self.view = 2;
-    }
     pub fn show_analytics(&mut self) {
         self.view = 0;
     }
     pub fn is_demo(&self) -> bool {
         self.demo
-    }
-
-    pub fn editing_providers(&self) -> bool {
-        self.view == 2
     }
 
     pub fn show(
@@ -410,10 +402,14 @@ fn balance_label(upstream: Option<&Balance>, estimated: Option<f64>) -> String {
     if upstream.kind == BalanceKind::UnlimitedKey {
         return tr("Unlimited key", "Key 不限额度").to_owned();
     }
-    if upstream.unit.eq_ignore_ascii_case("USD") {
-        return money(upstream.amount);
+    format_balance_amount(upstream.amount, &upstream.unit)
+}
+
+fn format_balance_amount(amount: Option<f64>, unit: &str) -> String {
+    if unit.eq_ignore_ascii_case("USD") {
+        return money(amount);
     }
-    upstream.amount.map_or_else(|| "—".to_owned(), |amount| format!("{amount:.2} {}", upstream.unit))
+    amount.map_or_else(|| "—".to_owned(), |amount| format!("{amount:.2} {unit}"))
 }
 
 fn summary(ui: &mut Ui, totals: &Totals, current: (String, String)) {
@@ -551,32 +547,40 @@ fn trend(ui: &mut Ui, analytics: &Analytics, today: NaiveDate, range: Range, mod
                 (PALETTE[2], tr("Output", "输出")),
                 (theme::TEXT_2(), tr("Daily total", "每日总消耗")),
             ] {
-                ui.label(RichText::new("●").size(10.0).color(color));
-                note(ui, label);
-                ui.add_space(4.0);
-            }
-            if let Some((peak, stats)) = analytics.days.iter().max_by_key(|(_, d)| d.tokens.total())
-            {
-                note(
-                    ui,
-                    format!(
-                        "{} {} · {} · {} {} · {} {}",
-                        tr("Peak", "峰值"),
-                        peak.format("%m-%d"),
-                        compact(stats.tokens.total()),
-                        analytics.days.len(),
-                        tr("active days", "活跃天"),
-                        tr("daily average", "日均"),
-                        compact(analytics.total.tokens.total() / analytics.days.len() as u64)
-                    ),
+                let mut entry = egui::text::LayoutJob::default();
+                entry.append(
+                    "●",
+                    0.0,
+                    egui::TextFormat::simple(egui::FontId::proportional(10.0), color),
                 );
+                entry.append(
+                    label,
+                    4.0,
+                    egui::TextFormat::simple(egui::FontId::proportional(11.0), theme::TEXT_2()),
+                );
+                ui.add(egui::Label::new(entry).wrap_mode(egui::TextWrapMode::Extend));
             }
         });
+        if let Some((peak, stats)) = analytics.days.iter().max_by_key(|(_, d)| d.tokens.total()) {
+            note(
+                ui,
+                format!(
+                    "{} {} · {} · {} {} · {} {}",
+                    tr("Peak", "峰值"),
+                    peak.format("%m-%d"),
+                    compact(stats.tokens.total()),
+                    analytics.days.len(),
+                    tr("active days", "活跃天"),
+                    tr("daily average", "日均"),
+                    compact(analytics.total.tokens.total() / analytics.days.len() as u64)
+                ),
+            );
+        }
         ui.add_space(3.0);
         let (bounds, response) =
             ui.allocate_exact_size(vec2(ui.available_width(), 156.0), Sense::hover());
         let plot = Rect::from_min_max(bounds.min + vec2(5.0, 10.0), bounds.max - vec2(52.0, 23.0));
-        if !plot.is_positive() {
+        if !plot.is_finite() || !plot.is_positive() {
             return;
         }
         let start = range
@@ -739,16 +743,16 @@ fn heatmap(ui: &mut Ui, analytics: &Analytics, today: NaiveDate, range: &mut Hea
         let offset = start.weekday().num_days_from_monday() as usize;
         let count = ((today - start).num_days() + 1) as usize;
         let rows = if *range == HeatRange::Year { 7 } else { 3 };
+        let width = ui.available_width();
         let columns = if rows == 7 {
             (count + offset).div_ceil(7)
         } else {
-            count.max(12).div_ceil(3)
+            // Fit more columns across wide cards while keeping short ranges compact.
+            let max_columns = count.div_ceil(2).max(count.min(4));
+            ((width / 32.0) as usize).clamp(count.div_ceil(3), max_columns)
         };
-        let step = ((ui.available_width() - 2.0).max(1.0) / columns as f32).min(if rows == 7 {
-            14.0
-        } else {
-            26.0
-        });
+        let step = ((width - 2.0).max(1.0) / columns as f32)
+            .min(if rows == 7 { 14.0 } else { 35.0 });
         let side = (step * 0.81).max(1.0);
         let max = analytics
             .all_days
@@ -775,9 +779,16 @@ fn heatmap(ui: &mut Ui, analytics: &Analytics, today: NaiveDate, range: &mut Hea
                 Color32::from_rgb(23, 152, 129),
             ]
         };
-        let (rect, response) =
-            ui.allocate_exact_size(vec2(ui.available_width(), 106.0), Sense::hover());
-        let origin = rect.min + vec2(1.0, ((rect.height() - rows as f32 * step) / 2.0).max(0.0));
+        let (rect, response) = ui.allocate_exact_size(vec2(width, 106.0), Sense::hover());
+        let origin = if rows == 7 {
+            rect.min + vec2(1.0, ((rect.height() - rows as f32 * step) / 2.0).max(0.0))
+        } else {
+            let size = vec2(
+                (columns - 1) as f32 * step + side,
+                (count.div_ceil(columns) - 1) as f32 * step + side,
+            );
+            rect.center() - size / 2.0
+        };
         let mut tip = None;
         for index in 0..count {
             let day = start + Days::new(index as u64);
@@ -1085,23 +1096,47 @@ fn details(
             "Tokens",
             tr("Cache hit", "缓存命中"),
             tr("Errors / success", "出错 / 成功率"),
-            tr("Cost", "费用"),
         ];
+        let cost_text = |text: RichText| {
+            egui::WidgetText::from(text.size(11.0)).into_galley(
+                ui,
+                Some(egui::TextWrapMode::Extend),
+                0.0,
+                egui::TextStyle::Body,
+            )
+        };
+        let cost_heading = cost_text(RichText::new(tr("Cost", "费用")).color(theme::TEXT_2()));
+        let costs: Vec<_> = rows
+            .iter()
+            .map(|(_, _, total)| {
+                cost_text(
+                    RichText::new(money((total.priced > 0).then_some(total.cost)))
+                        .monospace()
+                        .color(theme::TEXT()),
+                )
+            })
+            .collect();
+        let cost_width = costs
+            .iter()
+            .fold(cost_heading.size().x, |width, cost| width.max(cost.size().x));
         let width = ui.available_width();
         ScrollArea::horizontal()
             .id_salt("usage_details")
             .auto_shrink([false, true])
             .show(ui, |ui| {
+                // Horizontal ScrollArea gives the last grid cell unlimited layout width.
+                let table_right = ui.next_widget_position().x + width;
                 egui::Grid::new("usage_breakdown")
                     .num_columns(8)
                     .striped(true)
-                    .spacing(vec2(((width - 600.0) / 7.0).clamp(9.0, 32.0), 5.0))
+                    .spacing(vec2(((width - 760.0) / 7.0).clamp(10.0, 32.0), 5.0))
                     .show(ui, |ui| {
                         for label in columns {
                             note(ui, label);
                         }
+                        breakdown_cost_cell(ui, cost_heading, cost_width, table_right);
                         ui.end_row();
-                        for (id, name, total) in rows {
+                        for ((id, name, total), cost) in rows.into_iter().zip(costs) {
                             let found = providers.entries.iter().find(|p| p.id == id);
                             let is_active = if demo {
                                 id == "demo-jo"
@@ -1191,17 +1226,33 @@ fn details(
                                     theme::TEXT_2()
                                 },
                             );
-                            mono(
-                                ui,
-                                money((total.priced > 0).then_some(total.cost)),
-                                theme::TEXT(),
-                            );
+                            breakdown_cost_cell(ui, cost, cost_width, table_right);
                             ui.end_row();
                         }
                     });
             });
     });
     manage
+}
+
+fn breakdown_cost_cell(
+    ui: &mut Ui,
+    text: std::sync::Arc<egui::Galley>,
+    min_text_width: f32,
+    table_right: f32,
+) {
+    const RIGHT_PADDING: f32 = 16.0;
+    let width = (table_right - ui.next_widget_position().x).max(min_text_width + RIGHT_PADDING);
+    ui.allocate_ui_with_layout(
+        vec2(width, text.size().y),
+        Layout::right_to_left(Align::Center),
+        |ui| {
+            ui.set_min_width(width);
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.add_space(RIGHT_PADDING);
+            ui.label(text);
+        },
+    );
 }
 
 fn mini_bar(ui: &mut Ui, width: f32, fraction: f64, color: Color32) {
@@ -1335,6 +1386,7 @@ fn requests(ui: &mut Ui, analytics: &Analytics, records: &[Request], page: &mut 
 #[derive(Default)]
 pub struct Editor {
     draft: Option<Provider>,
+    setup: bool,
     secret: String,
     billing_secret: String,
     clear_billing_secret: bool,
@@ -1349,11 +1401,26 @@ pub enum EditAction {
     Activate(String),
     Delete(String),
     Sync(String),
+    SyncModels(String),
 }
 
 impl Editor {
     pub fn close(&mut self) {
         *self = Self::default();
+    }
+
+    pub fn start_setup(&mut self, new_provider: bool) {
+        self.close();
+        self.setup = true;
+        self.draft = new_provider.then(Provider::new);
+    }
+
+    pub fn setting_up(&self) -> bool {
+        self.setup
+    }
+
+    pub fn editing_id(&self) -> Option<&str> {
+        self.draft.as_ref().map(|draft| draft.id.as_str())
     }
 
     pub fn show(
@@ -1362,8 +1429,10 @@ impl Editor {
         providers: &Providers,
         ledger: &Ledger,
         busy: bool,
-        syncing: &[String],
+        billing_pending: impl Fn(&str) -> bool,
         sync_messages: &std::collections::HashMap<String, String>,
+        models_pending: impl Fn(&str) -> bool,
+        model_messages: &std::collections::HashMap<String, String>,
     ) -> Option<EditAction> {
         let mut action = None;
         ScrollArea::vertical().id_salt("providers_page").auto_shrink([false, false]).show(ui, |ui| {
@@ -1372,31 +1441,33 @@ impl Editor {
                 ui.add_space(12.0);
                 ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
                     ui.set_width(width);
-                    ui.label(RichText::new(tr("API providers", "API 供应商")).size(25.0).strong());
-                    note(ui, tr("Manage endpoints, available models and estimated costs.", "管理连接端点、可用模型与估算费用。"));
+                    ui.label(RichText::new(tr("API configuration", "API 配置")).size(29.0).strong());
+                    note(ui, if self.setup {
+                        tr("Enter the provider's Base URL, API key and model ID to connect.", "填写供应商的 Base URL、API 密钥与模型 ID 后即可连接。")
+                    } else {
+                        tr("Manage endpoints, available models and estimated costs.", "管理连接端点、可用模型与估算费用。")
+                    });
                     ui.add_space(8.0);
                     card(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             heading(ui, tr("Providers", "供应商列表"));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if widgets::icon_text_button(ui, IconKind::Plus, tr("Add provider", "添加供应商")).clicked() {
-                                    self.close();
-                                    self.draft = Some(Provider::new());
+                                    self.start_edit(Provider::new());
                                 }
                             });
                         });
                         ui.separator();
                         if provider_row(ui, "CL", "Grok CLI", tr("Use the existing CLI configuration", "使用当前 CLI 配置"),
-                            providers.active == CLI, busy, false).1 {
+                            providers.active == CLI, !busy, false).1 {
                             action = Some(EditAction::Activate(CLI.to_owned()));
                         }
                         for provider in &providers.entries {
                             ui.separator();
                             let (edit, activate) = provider_row(ui, &provider.initials(), &provider.name, provider.backend.label(),
-                                provider.id == providers.active, busy, true);
+                                provider.id == providers.active, !busy && !provider.model.is_empty(), true);
                             if edit {
-                                self.close();
-                                self.draft = Some(provider.clone());
+                                self.start_edit(provider.clone());
                             }
                             if activate { action = Some(EditAction::Activate(provider.id.clone())); }
                         }
@@ -1435,95 +1506,138 @@ impl Editor {
                                     self.reveal = !self.reveal;
                                 }
                             });
-                            ui.separator();
-                            heading(ui, tr("Balance and multiplier", "余额与消耗倍率"));
-                            if let Some(original) = original {
-                                let amount = usage::balance(original.balance, original.calibrated_at, &original.id, &ledger.requests);
-                                ui.horizontal_wrapped(|ui| {
-                                    let pending = syncing.iter().any(|id| *id == original.id);
-                                    let label = if pending { tr("Syncing…", "正在同步…") } else { tr("Sync from upstream", "从上游同步") };
-                                    if ui.add_enabled_ui(syncing.is_empty(), |ui| widgets::icon_text_button(ui, IconKind::Refresh, label).clicked()).inner && syncing.is_empty() {
-                                        action = Some(EditAction::Sync(original.id.clone()));
+                            if !self.setup {
+                                ui.separator();
+                                heading(ui, tr("Balance and multiplier", "余额与消耗倍率"));
+                                if let Some(original) = original {
+                                    ui.horizontal_wrapped(|ui| {
+                                        let pending = billing_pending(&original.id);
+                                        let label = if pending { tr("Syncing…", "正在同步…") } else { tr("Sync from upstream", "从上游同步") };
+                                        if ui.add_enabled_ui(!pending, |ui| widgets::icon_text_button(ui, IconKind::Refresh, label).clicked()).inner {
+                                            action = Some(EditAction::Sync(original.id.clone()));
+                                        }
+                                        if let Some(snapshot) = &original.upstream {
+                                            note(ui, format!("{} · {}", snapshot.source.label(), snapshot.fetched_at.with_timezone(&Local).format("%Y-%m-%d %H:%M")));
+                                        }
+                                    });
+                                    if let Some(message) = sync_messages.get(&original.id) {
+                                        note(ui, message);
                                     }
                                     if let Some(snapshot) = &original.upstream {
-                                        note(ui, format!("{} · {}", snapshot.source.label(), snapshot.fetched_at.with_timezone(&Local).format("%Y-%m-%d %H:%M")));
-                                    }
-                                });
-                                if let Some(message) = sync_messages.get(&original.id) {
-                                    note(ui, message);
-                                }
-                                if let Some(snapshot) = &original.upstream {
-                                    ui.horizontal_wrapped(|ui| {
-                                        if let Some(balance) = &snapshot.balance {
-                                            let title = match balance.kind {
-                                                BalanceKind::Wallet => tr("Wallet balance", "账户余额"),
-                                                BalanceKind::Subscription => tr("Remaining subscription quota", "订阅剩余额度"),
-                                                BalanceKind::KeyQuota => tr("Remaining key quota", "Key 剩余额度"),
-                                                BalanceKind::UnlimitedKey => tr("Key quota", "Key 额度"),
-                                            };
-                                            note(ui, format!("{title} · {}", balance_label(Some(balance), None)));
-                                        }
-                                        if let Some(rate) = snapshot.multiplier {
-                                            note(ui, format!("{} · {rate:.2}x", tr("Upstream multiplier", "上游倍率")));
-                                        } else {
-                                            note(ui, tr("Using the manual multiplier", "当前采用手填倍率"));
-                                        }
-                                    });
-                                    if snapshot.balance.as_ref().is_some_and(|b| b.kind == BalanceKind::UnlimitedKey) {
-                                        let hint = if original.has_billing_token() {
-                                            tr("The wallet balance is unavailable. Check the access token and user ID.", "上游未返回钱包余额，请检查账户访问令牌和用户 ID。")
-                                        } else {
-                                            tr("For a New API wallet, save an account access token and user ID, then sync again.", "如需读取 New API 钱包，请保存账户访问令牌和用户 ID 后重新同步。")
-                                        };
-                                        note(ui, hint);
-                                    }
-                                }
-                                ui.horizontal_wrapped(|ui| {
-                                    note(ui, format!("{} {}", tr("Local estimate", "本地估算余额"), money(amount)));
-                                    if widgets::ghost_button(ui, tr("Calibrate", "校准余额")).clicked() {
-                                        self.calibrate = true;
-                                        draft.balance = amount.map(|amount| amount.max(0.0));
-                                    }
-                                });
-                            }
-                            ui.horizontal_wrapped(|ui| {
-                                if original.is_none() || self.calibrate {
-                                    optional_amount(ui, tr("Balance $", "余额 $"), &mut draft.balance);
-                                }
-                                optional_amount(ui, tr("Quota $", "总额度 $"), &mut draft.quota);
-                                note(ui, tr("Fallback multiplier", "手填倍率"));
-                                ui.add(egui::DragValue::new(&mut draft.multiplier).range(0.0..=1_000.0).speed(0.05).fixed_decimals(2).suffix("x"));
-                            });
-                            ui.separator();
-                            egui::CollapsingHeader::new(tr("New API account balance (optional)", "New API 账户余额（可选）"))
-                                .id_salt("billing_account").show(ui, |ui| {
-                                    ui.horizontal_wrapped(|ui| {
-                                        field(ui, tr("User ID", "用户 ID"), &mut draft.billing_user, 90.0, "");
-                                        ui.add(egui::TextEdit::singleline(&mut self.billing_secret).password(true)
-                                            .desired_width(150.0).hint_text(if draft.has_billing_token() {
-                                                "••••••••••••"
+                                        ui.horizontal_wrapped(|ui| {
+                                            if let Some(balance) = &snapshot.balance {
+                                                let title = match balance.kind {
+                                                    BalanceKind::Wallet => tr("Wallet balance", "账户余额"),
+                                                    BalanceKind::Subscription => tr("Remaining subscription quota", "订阅剩余额度"),
+                                                    BalanceKind::KeyQuota => tr("Remaining key quota", "Key 剩余额度"),
+                                                    BalanceKind::UnlimitedKey => tr("Key quota", "Key 额度"),
+                                                };
+                                                note(ui, format!("{title} · {}", balance_label(Some(balance), None)));
+                                                if let Some(limit) = balance.limit {
+                                                    note(ui, format!("{} · {}", tr("Total quota", "总额度"), format_balance_amount(Some(limit), &balance.unit)));
+                                                }
+                                            }
+                                            if let Some(rate) = snapshot.multiplier {
+                                                note(ui, format!("{} · {rate:.2}x", tr("Upstream multiplier", "上游倍率")));
                                             } else {
-                                                tr("Access token", "账户访问令牌")
-                                            }));
-                                        if draft.has_billing_token() {
-                                            ui.checkbox(&mut self.clear_billing_secret, tr("Clear saved token", "清除已保存令牌"));
+                                                note(ui, tr("Using the manual multiplier", "当前采用手填倍率"));
+                                            }
+                                        });
+                                        if snapshot.balance.as_ref().is_some_and(|b| b.kind == BalanceKind::UnlimitedKey) {
+                                            let hint = if original.has_billing_token() {
+                                                tr("The wallet balance is unavailable. Check the access token and user ID.", "上游未返回钱包余额，请检查账户访问令牌和用户 ID。")
+                                            } else {
+                                                tr("Save an account access token and user ID to sync the New API wallet.", "如需同步 New API 钱包，请填写账户访问令牌和用户 ID 后保存。")
+                                            };
+                                            note(ui, hint);
                                         }
+                                    }
+                                }
+                                egui::CollapsingHeader::new(tr("Manual billing settings", "手动计费设置"))
+                                    .id_salt(("manual_billing", &draft.id))
+                                    .default_open(false)
+                                    .show(ui, |ui| {
+                                        if let Some(original) = original {
+                                            let amount = usage::balance(
+                                                original.balance, original.calibrated_at,
+                                                &original.id, &ledger.requests,
+                                            );
+                                            ui.horizontal_wrapped(|ui| {
+                                                note(ui, format!("{} {}", tr("Local estimate", "本地估算余额"), money(amount)));
+                                                if widgets::ghost_button(ui, tr("Calibrate", "校准余额")).clicked() {
+                                                    self.calibrate = true;
+                                                    draft.balance = amount.map(|amount| amount.max(0.0));
+                                                }
+                                            });
+                                        }
+                                        ui.horizontal_wrapped(|ui| {
+                                            if original.is_none() || self.calibrate {
+                                                optional_amount(ui, tr("Balance $", "余额 $"), &mut draft.balance);
+                                            }
+                                            optional_amount(ui, tr("Quota $", "总额度 $"), &mut draft.quota);
+                                            note(ui, tr("Fallback multiplier", "手填倍率"));
+                                            ui.add(egui::DragValue::new(&mut draft.multiplier).range(0.0..=1_000.0).speed(0.05).fixed_decimals(2).suffix("x"));
+                                        });
                                     });
-                                });
-                            ui.separator();
-                            heading(ui, tr("Models and USD per 1M tokens", "模型与单价（美元／百万 Token）"));
+                                ui.separator();
+                                egui::CollapsingHeader::new(tr("New API account balance (optional)", "New API 账户余额（可选）"))
+                                    .id_salt("billing_account").show(ui, |ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            field(ui, tr("User ID", "用户 ID"), &mut draft.billing_user, 90.0, "");
+                                            ui.add(egui::TextEdit::singleline(&mut self.billing_secret).password(true)
+                                                .desired_width(150.0).hint_text(if draft.has_billing_token() {
+                                                    "••••••••••••"
+                                                } else {
+                                                    tr("Access token", "账户访问令牌")
+                                                }));
+                                            if draft.has_billing_token() {
+                                                ui.checkbox(&mut self.clear_billing_secret, tr("Clear saved token", "清除已保存令牌"));
+                                            }
+                                        });
+                                    });
+                                ui.separator();
+                            }
+                            heading(ui, if self.setup {
+                                tr("Models", "模型")
+                            } else {
+                                tr("Models and USD per 1M tokens", "模型与单价（美元／百万 Token）")
+                            });
+                            ui.checkbox(&mut draft.auto_models, tr("Automatically fetch available models", "自动从上游获取可用模型"));
+                            if draft.auto_models {
+                                note(ui, tr("Models are fetched after saving. Manual entries remain available.", "保存后从上游获取模型，手填模型仍可用。"));
+                                if let Some(original) = original.filter(|p| p.auto_models) {
+                                    let pending = models_pending(&original.id);
+                                    let label = if pending { tr("Fetching models…", "正在获取模型…") } else { tr("Refresh models", "刷新模型") };
+                                    if ui.add_enabled_ui(!pending, |ui| widgets::icon_text_button(ui, IconKind::Refresh, label).clicked()).inner {
+                                        action = Some(EditAction::SyncModels(original.id.clone()));
+                                    }
+                                    if let Some(message) = model_messages.get(&original.id) {
+                                        note(ui, message);
+                                    } else if !original.discovered_models.is_empty() {
+                                        note(ui, format!("{} {}", tr("Cached upstream models ·", "已缓存上游模型 ·"), original.discovered_models.len()));
+                                    }
+                                }
+                            }
+                            if !self.setup {
+                                note(ui, tr("Supported Grok models use xAI list prices × the provider multiplier.", "已支持的 Grok 模型按 xAI 官方单价 × 供应商倍率估算。"));
+                            }
                             let mut remove = None;
                             for (index, model) in draft.models.iter_mut().enumerate() {
                                 ui.push_id(index, |ui| {
                                     ui.horizontal_wrapped(|ui| {
                                         field(ui, tr("Model ID", "模型 ID"), &mut model.name, 190.0, "grok-4.6");
-                                        let mut priced = model.rates.is_some();
-                                        if ui.checkbox(&mut priced, tr("Set prices", "配置单价")).changed() {
-                                            model.rates = priced.then(Rates::default);
+                                        let official = Rates::official_grok(&model.name, 0);
+                                        if !self.setup && official.is_none() {
+                                            let mut priced = model.rates.is_some();
+                                            if ui.checkbox(&mut priced, tr("Set prices", "配置单价")).changed() {
+                                                model.rates = priced.then(Rates::default);
+                                            }
                                         }
                                         if widgets::icon_text_button(ui, IconKind::Trash, tr("Remove", "移除")).clicked() { remove = Some(index); }
                                     });
-                                    if let Some(price) = &mut model.rates {
+                                    if let Some(price) = Rates::official_grok(&model.name, 0).filter(|_| !self.setup) {
+                                        note(ui, format!("{} · ${:.2} / ${:.2} / ${:.2}", tr("Official input / cache / output", "官方输入／缓存／输出"), price.input, price.cache, price.output));
+                                    } else if let Some(price) = model.rates.as_mut().filter(|_| !self.setup) {
                                         ui.horizontal_wrapped(|ui| {
                                             rate(ui, tr("Input", "输入"), &mut price.input);
                                             rate(ui, tr("Cache read", "缓存读取"), &mut price.cache);
@@ -1543,7 +1657,8 @@ impl Editor {
                             }
                             ui.horizontal_wrapped(|ui| {
                                 let editable = !busy || draft.id != providers.active;
-                                if widgets::primary_button(ui, tr("Save provider", "保存供应商"), editable).clicked() {
+                                let save = if self.setup { tr("Save and connect", "保存并连接") } else { tr("Save provider", "保存供应商") };
+                                if widgets::primary_button(ui, save, editable).clicked() {
                                     let mut candidate = draft.clone();
                                     if self.calibrate || original.is_none() { candidate.calibrated_at = chrono::Utc::now(); }
                                     let result = (|| {
@@ -1585,6 +1700,10 @@ impl Editor {
         });
         action
     }
+
+    fn start_edit(&mut self, provider: Provider) {
+        *self = Self { setup: self.setup, draft: Some(provider), ..Self::default() };
+    }
 }
 
 fn provider_row(
@@ -1593,7 +1712,7 @@ fn provider_row(
     name: &str,
     hint: &str,
     active: bool,
-    busy: bool,
+    can_activate: bool,
     editable: bool,
 ) -> (bool, bool) {
     let mut edit = false;
@@ -1613,7 +1732,7 @@ fn provider_row(
                 );
             } else {
                 activate = ui
-                    .add_enabled_ui(!busy, |ui| {
+                    .add_enabled_ui(can_activate, |ui| {
                         widgets::ghost_button(ui, tr("Activate", "设为当前"))
                     })
                     .inner

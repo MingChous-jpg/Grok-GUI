@@ -66,8 +66,12 @@ impl TrayBridge {
         let _ = self.tx.send(action);
         let ctx = self.ctx.read().expect("tray ctx lock").clone();
         if let Some(ctx) = ctx {
-            // Making the viewport visible guarantees winit schedules a frame
-            // for Show/Quit even when the hidden window had stopped drawing.
+            // Use the native close event so a hidden Windows viewport wakes up.
+            #[cfg(windows)]
+            if action == TrayAction::Quit && crate::win_chrome::post_close(&ctx) {
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+                return;
+            }
             if matches!(action, TrayAction::Show | TrayAction::Quit) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             }
@@ -110,6 +114,7 @@ fn install_event_handlers() {
     INSTALL.call_once(|| {
         MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
             let bridge = tray_bridge();
+            tracing::debug!(menu_id = ?event.id(), "Tray menu selected");
             if let Some(action) = bridge.menu_action(&event) {
                 bridge.dispatch(action);
             }

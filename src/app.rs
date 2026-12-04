@@ -11,9 +11,9 @@ use crate::acp::{
 };
 use crate::attachments::{self, PendingImage};
 use crate::config::{
-    auth_credentials_changed, auth_file_stamp, effort_label, is_authentication_required_error,
-    is_cli_authenticated, normalize_effort, resolve_grok_binary, AgentMode, AppConfig,
-    AuthFileStamp, MODELS,
+    auth_credentials_changed, auth_file_stamp, effort_label, has_cli_login_credentials,
+    is_authentication_required_error, is_cli_authenticated, resolve_grok_binary,
+    AgentMode, AppConfig, AuthFileStamp, MODELS,
 };
 use crate::desktop_notify;
 use crate::desktop_tray::{AppTray, TrayAction};
@@ -74,6 +74,11 @@ enum ProcessAction {
     Connect,
     Disconnect,
     EndTurn,
+}
+
+enum LoginFailure {
+    Network,
+    Process(String),
 }
 
 struct SidebarGroups {
@@ -193,7 +198,7 @@ pub struct GrokApp {
     /// First-run/update gate: Grok CLI must exist and be authenticated.
     onboarding_open: bool,
     login_started: bool,
-    login_rx: Option<std_mpsc::Receiver<Result<(), String>>>,
+    login_rx: Option<std_mpsc::Receiver<Result<(), LoginFailure>>>,
     /// Credential metadata captured immediately before `grok login`.
     login_auth_stamp: Option<AuthFileStamp>,
     /// Credential metadata inherited by the currently running agent.
@@ -767,7 +772,8 @@ impl GrokApp {
             self.install_rx = None;
         }
         if reconnect {
-            if is_cli_authenticated() {
+            let (_, authenticated) = self.readiness();
+            if authenticated {
                 self.onboarding_open = false;
                 self.connect_agent(ctx);
             } else {
@@ -781,7 +787,8 @@ impl GrokApp {
     fn readiness(&self) -> (bool, bool) {
         (
             resolve_grok_binary(&self.config.grok_path).is_ok(),
-            (self.providers.current().is_some() || is_cli_authenticated()) && !self.runtime_auth_rejected,
+            self.providers.current().is_some()
+                || (!self.runtime_auth_rejected && is_cli_authenticated()),
         )
     }
 
@@ -800,25 +807,23 @@ impl GrokApp {
         }
         self.last_readiness_probe = Some(std::time::Instant::now());
         self.settings.cli_status = probe_status_fast(&self.config.grok_path);
-        let credentials_present = self.settings.cli_status.authenticated;
-        let credentials_updated = self.login_started
-            && credentials_present
-            && auth_credentials_changed(self.login_auth_stamp.as_ref(), auth_file_stamp().as_ref());
-        if credentials_updated {
-            self.complete_grok_login(ctx);
-            return;
-        }
         if self.runtime_auth_rejected {
             self.settings.cli_status.authenticated = false;
+        }
+        if self.login_started && self.providers.current().is_none() {
+            return;
         }
         let installed = self.settings.cli_status.installed;
         let authenticated = self.providers.current().is_some() || self.settings.cli_status.authenticated;
         if installed && authenticated {
+            let setup_completed = self.onboarding_open;
             self.onboarding_open = false;
             self.login_started = false;
-            self.status = crate::i18n::t().onboarding_ready.into();
-            if !self.store.is_connected() && !self.store.is_connecting() {
-                self.pending_connect = true;
+            if setup_completed {
+                self.status = crate::i18n::t().onboarding_ready.into();
+                if self.config.auto_connect && !self.store.is_connected() && !self.store.is_connecting() {
+                    self.pending_connect = true;
+                }
             }
         } else if self.workspace != Workspace::Settings {
             self.onboarding_open = true;
@@ -833,6 +838,7 @@ impl GrokApp {
         self.runtime_auth_rejected = false;
         self.settings.cli_status = probe_status_fast(&self.config.grok_path);
         self.onboarding_open = false;
+        self.error_banner = None;
         self.status = crate::i18n::t().connecting_ellipsis.into();
         // Reconnect even when the old agent reports Connected: it was spawned
         // before login and does not reload auth.json at runtime.
@@ -847,7 +853,7 @@ impl GrokApp {
         let result = match self.login_rx.as_ref().map(|rx| rx.try_recv()) {
             Some(Ok(result)) => Some(result),
             Some(Err(std_mpsc::TryRecvError::Disconnected)) => {
-                Some(Err("grok login process channel disconnected".into()))
+                Some(Err(LoginFailure::Process("grok login process channel disconnected".into())))
             }
             _ => None,
         };
@@ -855,8 +861,15 @@ impl GrokApp {
             return;
         };
         self.login_rx = None;
+        if self.providers.current().is_some() || self.provider_editor.setting_up() {
+            self.login_started = false;
+            self.login_auth_stamp = None;
+            return;
+        }
 
-        if result.is_ok() && is_cli_authenticated() {
+        if auth_credentials_changed(self.login_auth_stamp.as_ref(), auth_file_stamp().as_ref())
+            && has_cli_login_credentials()
+        {
             self.complete_grok_login(ctx);
             return;
         }
@@ -868,11 +881,19 @@ impl GrokApp {
             self.settings.cli_status.authenticated = false;
         }
         self.onboarding_open = true;
-        if let Err(message) = result {
-            self.logs
-                .push_level(LogLevel::Error, format!("登录进程失败: {message}"));
-        }
-        self.error_banner = Some(crate::i18n::t().status_login_failed.into());
+        let s = crate::i18n::t();
+        let message = match result {
+            Err(LoginFailure::Network) => {
+                self.logs.push_level(LogLevel::Error, s.status_login_network_failed.into());
+                s.status_login_network_failed
+            }
+            Err(LoginFailure::Process(message)) => {
+                self.logs.push_level(LogLevel::Error, format!("登录进程失败: {message}"));
+                s.status_login_failed
+            }
+            Ok(()) => s.status_login_missing_credentials,
+        };
+        self.error_banner = Some(message.into());
         ctx.request_repaint();
     }
 
@@ -1055,7 +1076,6 @@ impl GrokApp {
         self.config.grok_path = s.grok_path.trim().to_string();
         self.config.cwd = s.cwd.trim().to_string();
         self.config.model = s.model.trim().to_string();
-        self.config.effort = normalize_effort(&s.effort).to_string();
         self.config
             .set_agent_mode(AgentMode::from_id(&s.permission_mode));
         self.config.dark_mode = s.dark_mode;
@@ -1080,7 +1100,6 @@ impl GrokApp {
         self.config.enter_to_send = s.enter_to_send;
         self.config.set_extra_args_line(&s.extra_args);
         self.config.user_display_name = AppConfig::sanitize_display_name(&s.user_display_name);
-        self.config.user_avatar_path = s.user_avatar_path.trim().to_string();
         self.config.check_updates_on_startup = s.check_updates_on_startup;
         self.config.show_tray = s.show_tray;
         self.config.close_to_tray = s.close_to_tray;
@@ -1091,7 +1110,6 @@ impl GrokApp {
         self.config.notify_only_when_unfocused = s.notify_only_when_unfocused;
         // Keep settings fields in sync with sanitized values
         self.settings.user_display_name = self.config.user_display_name.clone();
-        self.settings.user_avatar_path = self.config.user_avatar_path.clone();
     }
 
     fn ensure_tray(&mut self, ctx: &egui::Context) {
@@ -1144,10 +1162,13 @@ impl GrokApp {
                     }
                 }
                 TrayAction::Quit => {
+                    tracing::debug!("Closing from tray");
                     self.quit_requested = true;
                     self.window_hidden = false;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    if !ctx.input(|input| input.viewport().close_requested()) {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        ctx.request_repaint();
+                    }
                 }
             }
         }
@@ -1291,6 +1312,12 @@ impl GrokApp {
 
     fn connect_agent(&mut self, ctx: &egui::Context) {
         if self.store.is_connecting() {
+            return;
+        }
+        if let Some(provider) = self.providers.current().filter(|p| p.model.is_empty()) {
+            let id = provider.id.clone();
+            self.sync_provider_models(ctx, Some(&id), false);
+            self.status = crate::ui::desktop::tr("Waiting for upstream models", "等待上游模型列表").into();
             return;
         }
         let (installed, authenticated) = self.readiness();
@@ -1777,16 +1804,17 @@ impl GrokApp {
             let tokens = info.and_then(|r| r.usage);
             let model = info.and_then(|r| r.model.clone()).unwrap_or(model);
             let multiplier = provider.as_ref().map_or(1.0, |p| p.effective_multiplier());
-            let cost = provider.as_ref().and_then(|p| {
-                let price = |name: &str, tokens| {
-                    p.models.iter().find(|m| m.name == name)?.rates.map(|rates| rates.estimate(tokens, multiplier))
-                };
-                if let Some(report) = info.filter(|r| !r.models.is_empty()) {
-                    report.models.iter().try_fold(0.0, |sum, (name, tokens)| Some(sum + price(name, *tokens)?))
-                } else {
-                    price(&model, tokens?)
-                }
-            });
+            let price = |name: &str, tokens: crate::usage::Tokens| {
+                let prompt = tokens.input.saturating_add(tokens.cache);
+                crate::usage::Rates::official_grok(name, prompt)
+                    .or_else(|| provider.as_ref()?.models.iter().find(|m| m.name == name)?.rates)
+                    .map(|rates| rates.estimate(tokens, multiplier))
+            };
+            let cost = if let Some(report) = info.filter(|r| !r.models.is_empty()) {
+                report.models.iter().try_fold(0.0, |sum, (name, tokens)| Some(sum + price(name, *tokens)?))
+            } else {
+                tokens.and_then(|tokens| price(&model, tokens))
+            };
             let status = if client.was_cancelled() || info.is_some_and(|r| r.stop == "cancelled") {
                 Outcome::Cancelled
             } else if outcome.is_err() || info.is_some_and(|r| matches!(r.stop.as_str(), "refusal" | "error")) {
@@ -2259,26 +2287,26 @@ impl GrokApp {
         self.last_readiness_probe = None;
         self.error_banner = None;
         self.logs.push("正在启动浏览器登录".into());
-        let spawn_result = crate::spawn_util::command(&bin)
-            .args(["login", "--oauth"])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
+        let spawn_result = crate::spawn_util::grok_login_command(&bin).spawn();
         match spawn_result {
-            Ok(mut child) => {
+            Ok(child) => {
                 let (tx, rx) = std_mpsc::channel();
                 self.login_rx = Some(rx);
                 let ctx = ctx.clone();
                 std::thread::spawn(move || {
                     let result = child
-                        .wait()
-                        .map_err(|e| format!("wait for grok login: {e}"))
-                        .and_then(|status| {
-                            if status.success() {
-                                Ok(())
+                        .wait_with_output()
+                        .map_err(|e| LoginFailure::Process(format!("wait for grok login: {e}")))
+                        .and_then(|output| {
+                            if output.status.success() {
+                                return Ok(());
+                            }
+                            // OAuth output can include a private authorization URL.
+                            let stderr = String::from_utf8_lossy(&output.stderr);
+                            if stderr.contains("error sending request") || stderr.contains("operation timed out") {
+                                Err(LoginFailure::Network)
                             } else {
-                                Err(format!("grok login exited with {status}"))
+                                Err(LoginFailure::Process(format!("grok login exited with {}", output.status)))
                             }
                         });
                     let _ = tx.send(result);
@@ -3086,180 +3114,168 @@ impl GrokApp {
         {
             return;
         }
-        ctx.memory_mut(|memory| {
-            if let Some(id) = memory.focused() {
-                memory.surrender_focus(id);
-            }
-        });
-        self.input_focus_request = false;
         let s = crate::i18n::t();
         let installed = self.settings.cli_status.installed;
-        let authenticated = installed && self.settings.cli_status.authenticated;
-        let screen = ctx.screen_rect();
-
-        egui::Area::new(egui::Id::new("onboarding_scrim"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(screen.min)
-            .interactable(true)
-            .show(ctx, |ui| {
-                ui.painter().rect_filled(screen, 0.0, theme::modal_scrim());
-                ui.allocate_rect(screen, egui::Sense::click());
-            });
+        let authenticated = self.providers.current().is_some() || self.settings.cli_status.authenticated;
+        let id = egui::Id::new("win_onboarding");
+        let content_width = (ctx.screen_rect().width() - 76.0).clamp(0.0, 468.0);
 
         let mut install_clicked = false;
         let mut login_clicked = false;
+        let mut configure_key_clicked = false;
         let mut refresh_clicked = false;
         let mut advanced_clicked = false;
-        egui::Window::new(s.onboarding_title)
-            .id(egui::Id::new("win_onboarding"))
-            .order(egui::Order::Foreground)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .fixed_size([520.0, 440.0])
-            .resizable(false)
-            .collapsible(false)
-            .movable(false)
-            .title_bar(false)
-            .show_glass(
-                ctx,
+        egui::Modal::new(id)
+            .area(egui::Modal::default_area(id).fade_in(false))
+            .backdrop_color(theme::modal_scrim())
+            .frame(
                 Frame::NONE
                     .fill(theme::modal_fill())
-                    .stroke(Stroke::new(1.0, theme::BORDER()))
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER()))
                     .corner_radius(16)
-                    .inner_margin(Margin::same(26)),
-                |ui| {
-                    ui.set_width(468.0);
-                    ui.horizontal(|ui| {
-                        icons::grok_logo(ui, 32.0);
-                        ui.add_space(8.0);
-                        ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new(s.onboarding_title)
-                                    .size(20.0)
-                                    .strong()
-                                    .color(theme::TEXT()),
-                            );
-                            ui.label(
-                                RichText::new(s.onboarding_subtitle)
-                                    .size(12.5)
-                                    .color(theme::TEXT_3()),
-                            );
-                        });
+                    .inner_margin(Margin::same(26))
+                    .shadow(theme::modal_shadow()),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(content_width);
+                ui.horizontal(|ui| {
+                    icons::grok_logo(ui, 32.0);
+                    ui.add_space(8.0);
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(s.onboarding_title)
+                                .size(20.0)
+                                .strong()
+                                .color(theme::TEXT()),
+                        );
+                        ui.label(
+                            RichText::new(s.onboarding_subtitle)
+                                .size(12.5)
+                                .color(theme::TEXT_3()),
+                        );
                     });
-                    ui.add_space(22.0);
+                });
+                ui.add_space(22.0);
 
-                    let readiness_card =
-                        |ui: &mut Ui, title: &str, ready: bool, ok: &str, missing: &str| {
-                            Frame::NONE
-                                .fill(theme::SURFACE_2())
-                                .stroke(Stroke::new(1.0, theme::BORDER()))
-                                .corner_radius(10)
-                                .inner_margin(Margin::symmetric(14, 12))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.horizontal(|ui| {
+                let readiness_card =
+                    |ui: &mut Ui, title: &str, ready: bool, ok: &str, missing: &str| {
+                        Frame::NONE
+                            .fill(theme::SURFACE_2())
+                            .stroke(Stroke::new(1.0, theme::BORDER()))
+                            .corner_radius(10)
+                            .inner_margin(Margin::symmetric(14, 12))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(if ready { "●" } else { "○" })
+                                            .size(12.0)
+                                            .color(if ready {
+                                                theme::SUCCESS()
+                                            } else {
+                                                theme::WARNING()
+                                            }),
+                                    );
+                                    ui.vertical(|ui| {
                                         ui.label(
-                                            RichText::new(if ready { "●" } else { "○" })
-                                                .size(12.0)
-                                                .color(if ready {
-                                                    theme::SUCCESS()
-                                                } else {
-                                                    theme::WARNING()
-                                                }),
+                                            RichText::new(title)
+                                                .size(12.5)
+                                                .strong()
+                                                .color(theme::TEXT()),
                                         );
-                                        ui.vertical(|ui| {
-                                            ui.label(
-                                                RichText::new(title)
-                                                    .size(12.5)
-                                                    .strong()
-                                                    .color(theme::TEXT()),
-                                            );
-                                            ui.label(
-                                                RichText::new(if ready { ok } else { missing })
-                                                    .size(11.5)
-                                                    .color(theme::TEXT_3()),
-                                            );
-                                        });
+                                        ui.label(
+                                            RichText::new(if ready { ok } else { missing })
+                                                .size(11.5)
+                                                .color(theme::TEXT_3()),
+                                        );
                                     });
                                 });
-                        };
+                            });
+                    };
 
-                    readiness_card(
-                        ui,
-                        s.onboarding_cli_step,
-                        installed,
-                        s.onboarding_cli_ready,
-                        s.onboarding_cli_missing,
-                    );
-                    ui.add_space(8.0);
-                    readiness_card(
-                        ui,
-                        s.onboarding_auth_step,
-                        authenticated,
-                        s.onboarding_auth_ready,
-                        s.onboarding_auth_missing,
-                    );
+                readiness_card(
+                    ui,
+                    s.onboarding_cli_step,
+                    installed,
+                    s.onboarding_cli_ready,
+                    s.onboarding_cli_missing,
+                );
+                ui.add_space(8.0);
+                readiness_card(
+                    ui,
+                    s.onboarding_auth_step,
+                    authenticated,
+                    s.onboarding_auth_ready,
+                    s.onboarding_auth_missing,
+                );
 
-                    if self.login_started && !authenticated {
-                        ui.add_space(10.0);
-                        ui.label(
-                            RichText::new(s.onboarding_login_opened)
-                                .size(11.5)
-                                .color(theme::ACCENT()),
+                if let Some(error) = self.error_banner.as_deref() {
+                    ui.add_space(10.0);
+                    ui.label(RichText::new(error).size(11.5).color(theme::DANGER()));
+                } else if self.login_started && !authenticated {
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(s.onboarding_login_opened)
+                            .size(11.5)
+                            .color(theme::ACCENT()),
+                    );
+                }
+                if self.settings.installing && !self.settings.install_logs.is_empty() {
+                    ui.add_space(10.0);
+                    let start = self.settings.install_logs.len().saturating_sub(3);
+                    for line in &self.settings.install_logs[start..] {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(line)
+                                    .size(10.5)
+                                    .monospace()
+                                    .color(theme::TEXT_3()),
+                            )
+                            .truncate(),
                         );
                     }
-                    if self.settings.installing && !self.settings.install_logs.is_empty() {
-                        ui.add_space(10.0);
-                        let start = self.settings.install_logs.len().saturating_sub(3);
-                        for line in &self.settings.install_logs[start..] {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(line)
-                                        .size(10.5)
-                                        .monospace()
-                                        .color(theme::TEXT_3()),
-                                )
-                                .truncate(),
-                            );
+                }
+
+                ui.add_space(18.0);
+                ui.horizontal_wrapped(|ui| {
+                    if !installed {
+                        let label = if self.settings.installing {
+                            s.onboarding_installing
+                        } else {
+                            s.onboarding_install
+                        };
+                        if primary_button(ui, label, !self.settings.installing).clicked() {
+                            install_clicked = true;
+                        }
+                    } else if !authenticated {
+                        if primary_button(ui, s.onboarding_login, !self.login_started).clicked() {
+                            login_clicked = true;
                         }
                     }
-
-                    ui.add_space(18.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if !installed {
-                            let label = if self.settings.installing {
-                                s.onboarding_installing
-                            } else {
-                                s.onboarding_install
-                            };
-                            if primary_button(ui, label, !self.settings.installing).clicked() {
-                                install_clicked = true;
-                            }
-                        } else if !authenticated {
-                            if primary_button(ui, s.onboarding_login, !self.login_started).clicked() {
-                                login_clicked = true;
-                            }
-                        }
-                        if ghost_button(ui, s.onboarding_check_again).clicked() {
-                            refresh_clicked = true;
-                        }
-                        if quiet_link(ui, s.onboarding_advanced).clicked() {
-                            advanced_clicked = true;
-                        }
-                    });
-                    ui.add_space(12.0);
-                    ui.label(
-                        RichText::new(s.onboarding_required)
-                            .size(11.0)
-                            .color(theme::TEXT_3()),
-                    );
-                },
-            );
+                    if !authenticated && ghost_button(ui, s.onboarding_configure_key).clicked()
+                    {
+                        configure_key_clicked = true;
+                    }
+                    if ghost_button(ui, s.onboarding_check_again).clicked() {
+                        refresh_clicked = true;
+                    }
+                    if quiet_link(ui, s.onboarding_advanced).clicked() {
+                        advanced_clicked = true;
+                    }
+                });
+            });
 
         if install_clicked {
             self.start_cli_install();
         }
         if login_clicked {
             self.run_grok_login(ctx);
+        }
+        if configure_key_clicked {
+            self.open_settings();
+            self.settings.tab = SettingsTab::Providers;
+            self.provider_editor.start_setup(self.providers.entries.is_empty());
+            self.onboarding_open = false;
         }
         if refresh_clicked {
             self.last_readiness_probe = None;
@@ -3625,6 +3641,7 @@ impl GrokApp {
     }
 
     fn open_settings(&mut self) {
+        self.provider_sync.cancel_setup();
         self.provider_editor.close();
         self.rename_draft = None;
         self.glass_context.memory_mut(|memory| memory.close_popup());
@@ -4044,7 +4061,7 @@ impl GrokApp {
         ui.spacing_mut().item_spacing.y = 9.0;
         ui.add_space(INSET);
 
-        if !chat && (compact || !sidebar_visible) {
+        if workspace == Workspace::Settings || (!chat && (compact || !sidebar_visible)) {
             if icons::rail_button(ui, IconKind::ArrowLeft, labels.back_to_chat, false).clicked() {
                 self.return_to_chat(ui.ctx());
             }
@@ -4144,7 +4161,7 @@ impl GrokApp {
             &format_tokens_one(max),
             source,
             &self.config.model,
-            effort_label(&self.config.effort),
+            self.current_effort_label(),
             &extra,
         );
         context_meter(ui, used, Some(max), &tip)
@@ -4619,7 +4636,6 @@ impl GrokApp {
 
                         let mut preview_click: Option<ChatImage> = None;
                         let tex = &mut self.message_textures;
-                        let identity = chat_view::ChatIdentity::from_config(&self.config);
                         chat_view::render_timeline(
                             ui,
                             &self.timeline,
@@ -4643,7 +4659,7 @@ impl GrokApp {
                             can_fork,
                             |action, id| message_action = Some((action, id.to_owned())),
                             &mut self.show_all_history,
-                            identity,
+                            &self.config.user_display_name,
                             scroll_to_item.as_deref(),
                         );
                         if let Some(img) = preview_click {
@@ -5121,13 +5137,15 @@ impl GrokApp {
             // load/new applies the preference without touching another chat.
             let selected = self.selected_agent_id().map(str::to_owned);
             let bound = client.session_id();
-            if selected == bound {
+            if let Some(session_id) = bound.as_ref().filter(|id| Some(*id) == selected.as_ref()) {
                 let event_tx = self.event_tx.clone();
                 let repaint = ctx.clone();
+                let cwd = self.config.cwd.clone();
+                let session_id = session_id.clone();
                 self.rt.spawn(async move {
-                    if let Err(error) = client.set_mode(mode).await {
+                    if let Err(error) = client.set_mode(mode, &session_id, &cwd).await {
                         let _ = event_tx.send(AgentEvent::Error {
-                            message: format!("session/set_mode: {error:#}"),
+                            message: format!("{error:#}"),
                             turn_gen: None,
                         });
                     }
@@ -5170,7 +5188,7 @@ impl GrokApp {
                 let msg = crate::i18n::status_line(
                     self.store.host_phase().label(),
                     &self.config.model,
-                    effort_label(&self.config.effort),
+                    self.current_effort_label(),
                     &ctx_l,
                     &format!("{:?}", self.agent_pid),
                 );
@@ -5707,7 +5725,7 @@ impl GrokApp {
                 let output = resp.inner;
                 let resp = output.response;
 
-                if self.input_focus_request {
+                if self.input_focus_request && !self.onboarding_open {
                     resp.request_focus();
                     self.input_focus_request = false;
                 }
@@ -5988,87 +6006,29 @@ impl GrokApp {
                             }
                         }
 
-                        let effort_id = ui.make_persistent_id("composer_effort");
-                        let effort_label =
-                            crate::i18n::effort_chip(&effort_label(&self.config.effort));
-                        let effort_trigger = dropdown::trigger(
-                            ui,
-                            effort_id,
-                            RichText::new(effort_label)
-                                .size(11.5)
-                                .color(theme::TEXT_2()),
-                            false,
-                        )
-                        .on_hover_text(crate::i18n::t().effort_hint);
-                        picked_effort = dropdown::show(
-                            ui,
-                            effort_id,
-                            &effort_trigger,
-                            dropdown::Placement::Vertical(egui::AboveOrBelow::Above, Align::Max),
-                            186.0,
-                            |ui| {
-                                dropdown::heading(ui, crate::i18n::t().effort_heading);
-                                let mut choice = None;
-                                for (id, label) in crate::config::effort_choices() {
-                                    if dropdown::row(
-                                        ui,
-                                        label,
-                                        None,
-                                        normalize_effort(&self.config.effort) == id,
-                                        false,
-                                        true,
-                                    )
-                                    .clicked()
-                                    {
-                                        choice = Some(id.to_string());
-                                    }
-                                }
-                                choice
-                            },
-                        );
-
                         self.ui_provider_quick_switch(ui);
                         let model_id = ui.make_persistent_id("composer_model");
                         let model_trigger = dropdown::trigger(
                             ui,
                             model_id,
-                            RichText::new(widgets::truncate_chars(
+                            widgets::truncate_chars(
                                 &self.config.model,
                                 if compact_toolbar { 10 } else { 17 },
-                            ))
-                            .size(11.5)
-                            .color(theme::TEXT_2()),
-                            false,
+                            ),
                         )
                         .on_hover_text(&self.config.model);
-                        picked_model = dropdown::show(
+                        let selection = dropdown::show(
                             ui,
                             model_id,
                             &model_trigger,
                             dropdown::Placement::Vertical(egui::AboveOrBelow::Above, Align::Max),
-                            220.0,
-                            |ui| {
-                                dropdown::heading(ui, crate::i18n::t().model);
-                                let model_choices = self.picker_models();
-                                let mut choice = None;
-                                for model in model_choices {
-                                    if dropdown::row(
-                                        ui,
-                                        &model,
-                                        None,
-                                        self.config.model == model,
-                                        false,
-                                        true,
-                                    )
-                                    .on_hover_text(&model)
-                                    .clicked()
-                                    {
-                                        choice = Some(model);
-                                    }
-                                }
-                                choice
-                            },
+                            238.0,
+                            |ui| self.ui_model_choices(ui),
                         );
+                        if let Some((model, effort)) = selection {
+                            picked_model = model;
+                            picked_effort = effort;
+                        }
                     });
                 });
             });
@@ -6112,7 +6072,7 @@ impl GrokApp {
 
     fn picker_models(&self) -> Vec<String> {
         if let Some(provider) = self.providers.current() {
-            return provider.models.iter().map(|m| m.name.clone()).collect();
+            return provider.model_ids().map(str::to_owned).collect();
         }
         let mut models: Vec<_> = if self.live_model_ids.is_empty() {
             MODELS.iter().map(|model| (*model).to_owned()).collect()
@@ -6125,18 +6085,94 @@ impl GrokApp {
         models
     }
 
+    fn ui_model_choices(&self, ui: &mut egui::Ui) -> Option<(Option<String>, Option<String>)> {
+        dropdown::heading(ui, crate::i18n::t().model);
+        let can_change = !self.prompt_active() && !self.store.is_connecting();
+        let mut model_choice = None;
+        egui::ScrollArea::vertical()
+            .id_salt("model_rows")
+            .max_height(190.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                for model in self.picker_models() {
+                    if dropdown::row(ui, &model, None, self.config.model == model, false, can_change)
+                        .on_hover_text(&model)
+                        .clicked()
+                    {
+                        model_choice = Some(model);
+                    }
+                }
+            });
+
+        let reasoning = self.model_reasoning();
+        let tr = crate::ui::desktop::tr;
+        dropdown::divider(ui);
+        let heading = if reasoning.multi_agent {
+            tr("Agent count", "协作代理数量")
+        } else {
+            tr("Thinking depth", "思考深度")
+        };
+        dropdown::heading(ui, heading);
+        let selected = reasoning.selected(&self.config);
+        let auto = match reasoning.default.as_deref() {
+            Some(default) => format!("{} · {}", effort_label("auto"), effort_label(default)),
+            None => effort_label("auto").to_owned(),
+        };
+        let mut effort_choice = dropdown::row(
+            ui,
+            &auto,
+            None,
+            selected.is_none(),
+            false,
+            can_change && !reasoning.choices.is_empty(),
+        )
+        .clicked()
+        .then(|| "auto".to_owned());
+        for id in &reasoning.choices {
+            let label = match (reasoning.multi_agent, id.as_str()) {
+                (true, "low") => tr("4 agents", "4 个代理"),
+                (true, "high") => tr("16 agents", "16 个代理"),
+                _ => effort_label(id),
+            };
+            if dropdown::row(ui, label, None, selected == Some(id.as_str()), false, can_change)
+                .clicked()
+            {
+                effort_choice = Some(id.clone());
+            }
+        }
+        (model_choice.is_some() || effort_choice.is_some()).then_some((model_choice, effort_choice))
+    }
+
+    fn model_reasoning(&self) -> crate::models_cache::Reasoning {
+        let backend = self.providers.current().map(|provider| provider.backend);
+        crate::models_cache::Reasoning::for_model(&self.config.model, backend)
+    }
+
+    fn current_effort_label(&self) -> &str {
+        if !self.config.model_efforts.contains_key(self.config.model.trim()) {
+            return effort_label("auto");
+        }
+        let reasoning = self.model_reasoning();
+        effort_label(reasoning.selected(&self.config).unwrap_or("auto"))
+    }
+
     fn update_agent_selection(
         &mut self,
         ctx: &egui::Context,
         model: Option<String>,
         effort: Option<String>,
     ) {
+        if (model.is_some() || effort.is_some())
+            && (self.prompt_active() || self.store.is_connecting())
+        {
+            return;
+        }
         let mut changed = false;
         if let Some(model) = model.filter(|model| model != &self.config.model) {
             if self.providers.current().is_some() {
                 let mut next = self.providers.clone();
                 let current = next.entries.iter_mut().find(|p| p.id == next.active).unwrap();
-                if !current.models.iter().any(|entry| entry.name == model) {
+                if !current.model_ids().any(|name| name == model) {
                     return;
                 }
                 current.model.clone_from(&model);
@@ -6148,21 +6184,24 @@ impl GrokApp {
             }
             self.config.model = model;
             self.settings.model.clone_from(&self.config.model);
-            crate::models_cache::invalidate_models_cache();
             self.context_max = crate::models_cache::context_window_for(&self.config.model);
             self.context_used = None;
             changed = true;
         }
-        if let Some(effort) =
-            effort.filter(|effort| effort != normalize_effort(&self.config.effort))
-        {
-            self.config.effort = effort;
-            self.settings.effort.clone_from(&self.config.effort);
-            changed = true;
+        if let Some(effort) = effort {
+            let model = self.config.model.trim();
+            if effort == "auto" {
+                changed |= self.config.model_efforts.remove(model).is_some();
+            } else if self.config.model_efforts.get(model) != Some(&effort)
+                && self.model_reasoning().choices.contains(&effort)
+            {
+                self.config.model_efforts.insert(model.to_owned(), effort);
+                changed = true;
+            }
         }
         if changed {
             let _ = self.config.save();
-            if self.store.is_connected() || self.store.is_connecting() {
+            if self.store.is_connected() {
                 self.connect_agent(ctx);
             }
         }
@@ -6949,7 +6988,7 @@ impl eframe::App for GrokApp {
         let compact = screen.width() < 840.0;
         self.desktop_shortcuts(ctx, compact);
         // After UI is up, connect agent once
-        if self.pending_connect && self.frame_count >= 3 {
+        if self.pending_connect && self.frame_count >= 3 && !self.store.is_connecting() {
             self.pending_connect = false;
             self.connect_agent(ctx);
         }
@@ -6976,7 +7015,8 @@ impl eframe::App for GrokApp {
 
         // MUST run before any TextEdit: intercept Ctrl+V image paste so the
         // input field cannot swallow it.
-        if self.workspace != Workspace::Chat
+        if self.onboarding_open
+            || self.workspace != Workspace::Chat
             || (screen.width() < 840.0 && self.compact_sidebar_open)
         {
             self.cancel_clipboard_paste();
@@ -6992,6 +7032,11 @@ impl eframe::App for GrokApp {
 
         self.poll_events(ctx);
         self.poll_provider_sync();
+        self.poll_model_sync(ctx);
+        if self.frame_count == 3 {
+            self.sync_provider_billing(ctx, None, false);
+            self.sync_provider_models(ctx, None, false);
+        }
         if self.visible_turn() {
             self.heal_tool_display_only();
         }
@@ -7039,7 +7084,10 @@ impl eframe::App for GrokApp {
             }));
         }
 
-        let sidebar_visible = if compact {
+        let settings_sidebar = self.workspace == Workspace::Settings;
+        let sidebar_visible = if settings_sidebar {
+            true
+        } else if compact {
             self.compact_sidebar_open
         } else {
             self.sidebar_open
@@ -7077,18 +7125,23 @@ impl eframe::App for GrokApp {
         );
 
         let width_range = desktop::sidebar_width_range(screen.width(), compact, drawer_sidebar);
-        let sidebar_expanded = if drawer_sidebar {
+        let sidebar_expanded = if workspace == Workspace::Settings {
+            true
+        } else if drawer_sidebar {
             self.compact_sidebar_open && sidebar_blend == 1.0
         } else {
             self.sidebar_open && (compact || sidebar_blend == 1.0)
         };
         let adjustable = sidebar_expanded && width_range.start() < width_range.end();
         let full_sidebar_width = self.sidebar_width(ctx, &width_range, drawer_sidebar, adjustable);
-        let sidebar_width = match (compact, utility_page) {
-            (true, true) if self.sidebar_open => full_sidebar_width,
-            (true, true) => 0.0,
-            (true, false) => 0.0,
-            (false, _) => (full_sidebar_width * sidebar_blend).round(),
+        let sidebar_width = if workspace == Workspace::Settings {
+            full_sidebar_width
+        } else {
+            match (compact, utility_page) {
+                (true, true) if self.sidebar_open => full_sidebar_width,
+                (true, _) => 0.0,
+                (false, _) => (full_sidebar_width * sidebar_blend).round(),
+            }
         };
 
         if sidebar_width > 0.0 {
@@ -7116,7 +7169,13 @@ impl eframe::App for GrokApp {
                                     false
                                 }
                                 Workspace::Logs => self.logs.nav(ui, !compact),
-                                Workspace::Usage => self.usage_page.nav(ui, !compact),
+                                Workspace::Usage => {
+                                    let (back, manage) = self.usage_page.nav(ui, !compact);
+                                    if manage {
+                                        self.open_provider_settings();
+                                    }
+                                    back
+                                }
                                 Workspace::Help => {
                                     crate::ui::help::nav(ui, &mut self.help_tab, !compact)
                                 }
@@ -7286,10 +7345,148 @@ impl eframe::App for GrokApp {
         self.connect_generation.fetch_add(1, Ordering::SeqCst);
         self.stop_stream_pump();
         if let Some(c) = self.client.lock().take() {
-            self.rt.block_on(async move {
-                c.shutdown().await;
-            });
+            self.rt.block_on(c.shutdown());
         }
+    }
+}
+
+#[cfg(test)]
+mod onboarding_tests {
+    use super::*;
+
+    #[test]
+    fn collapsed_chat_sidebar_still_shows_settings_and_can_open_usage() {
+        fn contains(shape: &egui::Shape, text: &str) -> bool {
+            match shape {
+                egui::Shape::Text(shape) => shape.galley.text() == text,
+                egui::Shape::Vec(shapes) => shapes.iter().any(|shape| contains(shape, text)),
+                _ => false,
+            }
+        }
+        let ctx = egui::Context::default();
+        let mut app = GrokApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        let mut frame = eframe::Frame::_new_kittest();
+        app.onboarding_open = false;
+        app.pending_connect = false;
+        app.pending_update_check = false;
+        app.config.show_tray = false;
+        app.config.ambient_light = false;
+        app.sidebar_open = false;
+        app.providers = crate::providers::Providers::default();
+        let mut provider = crate::providers::Provider::new();
+        provider.name = "Fixture Provider".into();
+        app.providers.entries.push(provider);
+        app.usage = crate::usage::Ledger { requests: Vec::new(), revision: 0 };
+        app.open_provider_settings();
+        let render = |app: &mut GrokApp, frame: &mut eframe::Frame, width| {
+            ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 1300.0),
+                )),
+                ..Default::default()
+            }, |ctx| eframe::App::update(app, ctx, frame))
+        };
+        for width in [1280.0, 540.0] {
+            app.open_provider_settings();
+            let settings = render(&mut app, &mut frame, width);
+            let title = crate::ui::desktop::tr("API configuration", "API 配置");
+            assert!(settings.shapes.iter().filter(|shape| contains(&shape.shape, title)).count() >= 2);
+            app.toggle_sidebar(&ctx, width < 840.0);
+            assert!(!app.sidebar_open);
+            app.open_usage(&ctx);
+            for _ in 0..3 {
+                let usage = render(&mut app, &mut frame, width);
+                assert!(usage.shapes.iter().all(|shape| shape.shape.visual_bounding_rect().is_finite()
+                    || shape.shape.visual_bounding_rect() == egui::Rect::NOTHING));
+                let heading = crate::ui::desktop::tr("Daily Token usage", "每日 Token 用量趋势");
+                assert!(usage.shapes.iter().any(|shape| contains(&shape.shape, heading)));
+            }
+        }
+    }
+
+    #[test]
+    fn api_key_setup_remains_clickable_after_clicking_the_backdrop() {
+        fn find_text(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find_text(s, label)),
+                _ => None,
+            }
+        }
+
+        let ctx = egui::Context::default();
+        let mut app = GrokApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        app.providers = crate::providers::Providers::default();
+        app.onboarding_open = true;
+        app.settings.cli_status.installed = true;
+        app.settings.cli_status.authenticated = false;
+        app.last_readiness_probe = Some(std::time::Instant::now());
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(540.0, 580.0));
+        let mut background_clicks = 0;
+        let mut frame = |events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let rect = egui::Rect::from_min_size(
+                            egui::pos2(8.0, 54.0),
+                            egui::vec2(28.0, 28.0),
+                        );
+                        if ui
+                            .interact(
+                                rect,
+                                egui::Id::new("setup_background"),
+                                egui::Sense::click(),
+                            )
+                            .clicked()
+                        {
+                            background_clicks += 1;
+                        }
+                    });
+                    app.ui_onboarding(ctx);
+                },
+            )
+        };
+        let pointer = |pos, pressed| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: egui::PointerButton::Primary,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        for _ in 0..3 {
+            frame(Vec::new());
+        }
+        let outside = egui::pos2(22.0, 68.0);
+        frame(pointer(outside, true));
+        let output = frame(pointer(outside, false));
+        let button_at = |output: &egui::FullOutput, label| {
+            output
+                .shapes
+                .iter()
+                .find_map(|s| find_text(&s.shape, label))
+                .expect("setup displays the expected action")
+        };
+        let button = button_at(&output, crate::i18n::t().onboarding_configure_key);
+        frame(pointer(button, true));
+        frame(pointer(button, false));
+
+        assert_eq!(background_clicks, 0);
+        assert!(matches!(app.workspace, Workspace::Settings));
+        assert_eq!(app.settings.tab, SettingsTab::Providers);
+        assert!(app.provider_editor.setting_up());
+        assert!(!app.onboarding_open);
     }
 }
 

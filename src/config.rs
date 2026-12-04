@@ -1,12 +1,13 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 const APP_DIR: &str = "GrokApp";
 const CONFIG_FILE: &str = "config.json";
 const DEFAULT_SIDEBAR_WIDTH: f32 = 264.0;
 
-/// Permission / execution modes aligned with Grok CLI 1.0 (`session/set_mode`).
+/// Permission / execution modes aligned with Grok CLI 1.0.
 ///
 /// Shift+Tab cycle matches the TUI order (auto near the front of the cycle):
 /// **Normal → Auto → Plan → Always-Approve**.
@@ -25,7 +26,7 @@ pub enum AgentMode {
 impl AgentMode {
     pub const ALL: [Self; 4] = [Self::Normal, Self::Auto, Self::Plan, Self::AlwaysApprove];
 
-    /// ACP `modeId` / `session/set_mode` value.
+    /// Stable identifier for saved preferences and mode events.
     pub const fn id(self) -> &'static str {
         match self {
             Self::Normal => "default",
@@ -73,13 +74,12 @@ impl AgentMode {
         matches!(self, Self::AlwaysApprove)
     }
 
-    /// `_meta` flags for `session/new` (CLI 1.0 ACP docs).
-    pub fn session_new_meta(self) -> serde_json::Value {
-        match self {
-            Self::AlwaysApprove => serde_json::json!({ "yoloMode": true }),
-            Self::Auto => serde_json::json!({ "autoMode": true }),
-            Self::Normal | Self::Plan => serde_json::json!({}),
-        }
+    /// Permissions on `session/new` and `session/load`, including explicit resets.
+    pub fn session_permission_meta(self) -> serde_json::Value {
+        serde_json::json!({
+            "yoloMode": self.always_approves(),
+            "autoMode": self == Self::Auto,
+        })
     }
 }
 
@@ -101,8 +101,8 @@ pub struct AppConfig {
     pub cwd: String,
     /// Model id (e.g. grok-4.5). Empty = CLI default.
     pub model: String,
-    /// Reasoning effort: `low` | `medium` | `high` → CLI `--reasoning-effort`.
-    pub effort: String,
+    /// Explicit reasoning overrides by model ID. An absent entry uses the model default.
+    pub model_efforts: HashMap<String, String>,
     /// Auto-approve all tool executions (`grok agent --always-approve`).
     ///
     /// Kept for backward-compatible config migration. `permission_mode` is the
@@ -167,7 +167,7 @@ impl Default for AppConfig {
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|_| ".".into()),
             model: "grok-4.5".into(),
-            effort: "medium".into(),
+            model_efforts: HashMap::new(),
             always_approve: true,
             permission_mode: "bypassPermissions".into(),
             extra_agent_args: Vec::new(),
@@ -434,6 +434,10 @@ pub fn is_cli_authenticated() -> bool {
         return true;
     }
 
+    has_cli_login_credentials()
+}
+
+pub(crate) fn has_cli_login_credentials() -> bool {
     let Some(path) = grok_home().map(|h| h.join("auth.json")) else {
         return false;
     };
@@ -502,6 +506,13 @@ mod tests {
     }
 
     #[test]
+    fn legacy_global_effort_does_not_override_model_defaults() {
+        let config =
+            AppConfig::from_json_with_migration(r#"{"model":"grok-4.3","effort":"medium"}"#);
+        assert!(config.model_efforts.is_empty());
+    }
+
+    #[test]
     fn legacy_always_approve_migrates_to_acp_mode() {
         let enabled = AppConfig::from_json_with_migration(r#"{"always_approve":true}"#);
         assert_eq!(enabled.agent_mode(), AgentMode::AlwaysApprove);
@@ -526,18 +537,28 @@ mod tests {
         );
         assert_eq!(AgentMode::Auto.cli_permission_mode(), "auto");
         assert!(!AgentMode::Auto.always_approves());
-        assert!(AgentMode::AlwaysApprove.session_new_meta()["yoloMode"]
-            .as_bool()
-            .unwrap_or(false));
-        assert!(AgentMode::Auto.session_new_meta()["autoMode"]
-            .as_bool()
-            .unwrap_or(false));
+        assert_eq!(
+            AgentMode::AlwaysApprove.session_permission_meta(),
+            serde_json::json!({ "yoloMode": true, "autoMode": false })
+        );
+        assert_eq!(
+            AgentMode::Auto.session_permission_meta(),
+            serde_json::json!({ "yoloMode": false, "autoMode": true })
+        );
+        assert_eq!(
+            AgentMode::Normal.session_permission_meta(),
+            serde_json::json!({ "yoloMode": false, "autoMode": false })
+        );
     }
 }
 
 /// Well-known model choices for the desktop picker.
 pub const MODELS: &[&str] = &[
     "grok-4.5",
+    "grok-4.7",
+    "grok-4.6",
+    "grok-4.3",
+    "grok-4.20-multi-agent",
     "grok-4",
     "grok-3",
     "grok-3-mini",
@@ -545,39 +566,16 @@ pub const MODELS: &[&str] = &[
     "grok-2-vision-latest",
 ];
 
-/// Reasoning effort ids (`grok agent --reasoning-effort`). Labels via [`effort_label`].
-pub const EFFORT_IDS: &[&str] = &["low", "medium", "high"];
-
-/// Legacy alias used by settings pickers: (id, localized full label).
-pub fn effort_choices() -> [(&'static str, &'static str); 3] {
+pub fn effort_label(id: &str) -> &str {
     let s = crate::i18n::t();
-    [
-        ("low", s.effort_low_full),
-        ("medium", s.effort_medium_full),
-        ("high", s.effort_high_full),
-    ]
-}
-
-/// @deprecated use [`effort_choices`] — kept for call sites during migration.
-pub const EFFORTS: &[(&str, &str)] = &[
-    ("low", "Low · faster"),
-    ("medium", "Medium · balanced"),
-    ("high", "High · deeper"),
-];
-
-pub fn normalize_effort(s: &str) -> &'static str {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "low" | "l" | "minimal" | "min" => "low",
-        "high" | "h" | "max" | "maximum" => "high",
-        _ => "medium",
-    }
-}
-
-pub fn effort_label(id: &str) -> &'static str {
-    let s = crate::i18n::t();
-    match normalize_effort(id) {
+    match id {
+        "auto" => crate::ui::desktop::tr("Automatic", "自动"),
+        "none" => crate::ui::desktop::tr("Off", "关闭"),
+        "minimal" => crate::ui::desktop::tr("Minimal", "极低"),
         "low" => s.effort_low,
+        "medium" => s.effort_medium,
         "high" => s.effort_high,
-        _ => s.effort_medium,
+        "xhigh" => crate::ui::desktop::tr("Extra high", "最高"),
+        _ => id,
     }
 }

@@ -43,10 +43,9 @@ struct ClientInner {
     /// generation installs this client. Emitting Connected inside start()
     /// allowed stale concurrent reconnects to mark the wrong process ready.
     agent_info: Mutex<Option<(String, String)>>,
-    /// When true, answer session/request_permission immediately (ACP host-side).
-    /// Must not wait for UI — otherwise tools freeze mid-turn.
-    always_approve: AtomicBool,
-    preferred_mode: Mutex<String>,
+    /// Confirmed permissions of the bound session, separate from the next preference.
+    bound_mode: Mutex<Option<AgentMode>>,
+    preferred_mode: Mutex<AgentMode>,
     cancel_requested: AtomicBool,
     /// True while a session/prompt RPC is outstanding. Concurrent prompts corrupt turns.
     prompt_inflight: AtomicBool,
@@ -80,9 +79,13 @@ impl AcpClient {
             args.push("--model".into());
             args.push(config.model.trim().into());
         }
-        let effort = crate::config::normalize_effort(&config.effort);
-        args.push("--reasoning-effort".into());
-        args.push(effort.into());
+        let backend = provider.as_ref().map(|runtime| runtime.backend);
+        let reasoning = crate::models_cache::Reasoning::for_model(&config.model, backend);
+        let effort = reasoning.effective(config);
+        if let Some(effort) = effort {
+            args.push("--reasoning-effort".into());
+            args.push(effort.into());
+        }
         let initial_mode = config.agent_mode();
         if initial_mode.always_approves() {
             args.push("--always-approve".into());
@@ -95,12 +98,13 @@ impl AcpClient {
             message: format!(
                 "agent args: model={} effort={} mode={}",
                 config.model,
-                effort,
+                effort.unwrap_or("auto"),
                 initial_mode.id()
             ),
         });
 
         let mut cmd = Command::from(crate::spawn_util::command(&binary));
+        let authenticate_cli_account = provider.is_none();
         if let Some(provider) = provider {
             provider.apply(&mut cmd);
         }
@@ -130,8 +134,8 @@ impl AcpClient {
             session_gate: tokio::sync::Mutex::new(()),
             child_id: Mutex::new(pid),
             agent_info: Mutex::new(None),
-            always_approve: AtomicBool::new(initial_mode.always_approves()),
-            preferred_mode: Mutex::new(initial_mode.id().to_string()),
+            bound_mode: Mutex::new(None),
+            preferred_mode: Mutex::new(initial_mode),
             cancel_requested: AtomicBool::new(false),
             prompt_inflight: AtomicBool::new(false),
             loading_history: AtomicBool::new(false),
@@ -192,7 +196,7 @@ impl AcpClient {
         // Only initialize — do NOT session/new here. Creating a session on every
         // connect spams empty ~/.grok/sessions entries. Session is created lazily
         // only when the user sends the first prompt.
-        if let Err(error) = client.initialize().await {
+        if let Err(error) = client.initialize(authenticate_cli_account).await {
             client.shutdown().await;
             return Err(error);
         }
@@ -222,9 +226,10 @@ impl AcpClient {
     /// Drop the in-memory session id so the next prompt/new creates a fresh one.
     pub fn clear_session(&self) {
         *self.inner.session_id.lock() = None;
+        *self.inner.bound_mode.lock() = None;
     }
 
-    async fn initialize(&self) -> Result<()> {
+    async fn initialize(&self, authenticate_cli_account: bool) -> Result<()> {
         let params = json!({
             "protocolVersion": 1,
             // Advertise only what we implement — claiming terminal without handlers
@@ -257,10 +262,11 @@ impl AcpClient {
             });
         }
 
-        // CLI 1.0 advertises authMethods. Prefer explicit `authenticate` with the
-        // cached token so team/subscription meta is loaded; ignore failures —
-        // session/new still works when ~/.grok/auth.json is already valid.
-        if let Some(method_id) = preferred_auth_method_id(&result) {
+        // API providers authenticate with their own key. For the Grok account,
+        // explicitly authenticate so the CLI can load subscription metadata.
+        if let Some(method_id) =
+            authenticate_cli_account.then(|| preferred_auth_method_id(&result)).flatten()
+        {
             match self
                 .request("authenticate", json!({ "methodId": method_id }))
                 .await
@@ -296,23 +302,19 @@ impl AcpClient {
     }
 
     async fn new_session_unlocked(&self, cwd: &str) -> Result<String> {
-        let mode_id = self.inner.preferred_mode.lock().clone();
-        let mode = AgentMode::from_id(&mode_id);
-        let meta = mode.session_new_meta();
-        let mut params = json!({
+        let mode = *self.inner.preferred_mode.lock();
+        let params = json!({
             "cwd": cwd,
-            "mcpServers": []
+            "mcpServers": [],
+            "_meta": mode.session_permission_meta(),
         });
-        // CLI 1.0 ACP: yoloMode / autoMode on session/new (in addition to set_mode).
-        if meta.as_object().map(|o| !o.is_empty()).unwrap_or(false) {
-            params["_meta"] = meta;
-        }
         let result = self.request("session/new", params).await?;
         let session_id = result
             .get("sessionId")
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow!("session/new missing sessionId: {result}"))?
             .to_string();
+        *self.inner.bound_mode.lock() = None;
         *self.inner.session_id.lock() = Some(session_id.clone());
         if let Some(ev) = models_update_from_session_models(result.get("models")) {
             let _ = self.inner.event_tx.send(ev);
@@ -320,7 +322,7 @@ impl AcpClient {
         let _ = self.inner.event_tx.send(AgentEvent::SessionCreated {
             session_id: session_id.clone(),
         });
-        self.apply_preferred_mode_unlocked(&session_id).await?;
+        self.apply_bound_mode(&session_id, mode).await?;
         Ok(session_id)
     }
 
@@ -331,58 +333,71 @@ impl AcpClient {
     }
 
     async fn load_session_unlocked(&self, session_id: &str, cwd: &str) -> Result<String> {
+        let mode = *self.inner.preferred_mode.lock();
+        self.request_session_load(session_id, cwd, mode).await?;
+        *self.inner.bound_mode.lock() = None;
+        *self.inner.session_id.lock() = Some(session_id.to_owned());
+        let _ = self.inner.event_tx.send(AgentEvent::SessionLoaded {
+            session_id: session_id.to_owned(),
+        });
+        self.apply_bound_mode(session_id, mode).await?;
+        Ok(session_id.to_owned())
+    }
+
+    async fn request_session_load(&self, session_id: &str, cwd: &str, mode: AgentMode) -> Result<()> {
         let params = json!({
             "sessionId": session_id,
             "cwd": cwd,
-            "mcpServers": []
+            "mcpServers": [],
+            "_meta": mode.session_permission_meta(),
         });
         self.inner.loading_history.store(true, Ordering::SeqCst);
         let result = self.request("session/load", params).await;
         self.inner.loading_history.store(false, Ordering::SeqCst);
         let result = result?;
-        let sid = result
+        let loaded = result
             .get("sessionId")
             .and_then(|v| v.as_str())
-            .unwrap_or(session_id)
-            .to_string();
-        *self.inner.session_id.lock() = Some(sid.clone());
-        let _ = self.inner.event_tx.send(AgentEvent::SessionLoaded {
-            session_id: sid.clone(),
-        });
-        self.apply_preferred_mode_unlocked(&sid).await?;
-        Ok(sid)
+            .unwrap_or(session_id);
+        if loaded != session_id {
+            self.clear_session();
+            return Err(anyhow!(
+                "session binding mismatch: expected {session_id}, loaded {loaded}"
+            ));
+        }
+        Ok(())
     }
 
     pub fn set_preferred_mode(&self, mode: AgentMode) {
-        *self.inner.preferred_mode.lock() = mode.id().to_string();
-        self.inner
-            .always_approve
-            .store(mode.always_approves(), Ordering::SeqCst);
+        *self.inner.preferred_mode.lock() = mode;
     }
 
     /// Apply the selected Grok session mode without restarting the agent.
-    pub async fn set_mode(&self, mode: AgentMode) -> Result<()> {
-        if self.is_prompt_inflight() {
-            return Err(anyhow!("cannot switch mode while a prompt is running"));
-        }
-        self.set_preferred_mode(mode);
+    pub async fn set_mode(&self, mode: AgentMode, session_id: &str, cwd: &str) -> Result<()> {
         let _session_guard = self.inner.session_gate.lock().await;
-        let Some(session_id) = self.session_id() else {
-            let _ = self.inner.event_tx.send(AgentEvent::ModeChanged {
-                session_id: None,
-                mode_id: mode.id().to_string(),
-            });
+        if self.session_id().as_deref() != Some(session_id) || *self.inner.preferred_mode.lock() != mode {
             return Ok(());
-        };
-        self.apply_mode_unlocked(&session_id, mode.id()).await
+        }
+        self.update_bound_mode(session_id, cwd, mode).await
     }
 
-    async fn apply_preferred_mode_unlocked(&self, session_id: &str) -> Result<()> {
-        let mode_id = self.inner.preferred_mode.lock().clone();
-        self.apply_mode_unlocked(session_id, &mode_id).await
+    async fn update_bound_mode(&self, session_id: &str, cwd: &str, mode: AgentMode) -> Result<()> {
+        let previous = *self.inner.bound_mode.lock();
+        if previous == Some(mode) {
+            return Ok(());
+        }
+        *self.inner.bound_mode.lock() = None;
+        if matches!(mode, AgentMode::Auto | AgentMode::AlwaysApprove)
+            && matches!(previous, None | Some(AgentMode::Plan))
+        {
+            // Leave plan mode before applying the session's permission flags.
+            self.request_execution_mode(session_id, AgentMode::Normal.id()).await?;
+        }
+        self.request_session_load(session_id, cwd, mode).await?;
+        self.apply_bound_mode(session_id, mode).await
     }
 
-    async fn apply_mode_unlocked(&self, session_id: &str, mode_id: &str) -> Result<()> {
+    async fn request_execution_mode(&self, session_id: &str, mode_id: &str) -> Result<()> {
         self.request(
             "session/set_mode",
             json!({
@@ -391,10 +406,16 @@ impl AcpClient {
             }),
         )
         .await?;
-        let mode = AgentMode::from_id(mode_id);
-        self.inner
-            .always_approve
-            .store(mode.always_approves(), Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn apply_bound_mode(&self, session_id: &str, mode: AgentMode) -> Result<()> {
+        // Grok accepts only default and plan as mode IDs. Auto and always-approve
+        // are already carried by session/new or session/load above.
+        if matches!(mode, AgentMode::Normal | AgentMode::Plan) {
+            self.request_execution_mode(session_id, mode.id()).await?;
+        }
+        *self.inner.bound_mode.lock() = Some(mode);
         let _ = self.inner.event_tx.send(AgentEvent::ModeChanged {
             session_id: Some(session_id.to_string()),
             mode_id: mode.id().to_string(),
@@ -463,12 +484,7 @@ impl AcpClient {
             let session_id = match target_session_id {
                 Some(expected) => {
                     if self.session_id().as_deref() != Some(expected.as_str()) {
-                        let loaded = self.load_session_unlocked(&expected, cwd).await?;
-                        if loaded != expected {
-                            return Err(anyhow!(
-                                "session binding mismatch: expected {expected}, loaded {loaded}"
-                            ));
-                        }
+                        self.load_session_unlocked(&expected, cwd).await?;
                     }
                     let actual = self.session_id().ok_or_else(|| {
                         anyhow!("session binding lost before prompt: expected {expected}")
@@ -478,6 +494,8 @@ impl AcpClient {
                             "session binding mismatch: expected {expected}, actual {actual}"
                         ));
                     }
+                    let mode = *self.inner.preferred_mode.lock();
+                    self.update_bound_mode(&expected, cwd, mode).await?;
                     expected
                 }
                 None => self.new_session_unlocked(cwd).await?,
@@ -567,12 +585,14 @@ impl AcpClient {
     }
 
     pub async fn shutdown(&self) {
-        let _ = self.cancel().await;
-        // Drop stdin to signal EOF
-        *self.inner.stdin.lock().await = None;
         self.inner.alive.store(false, Ordering::SeqCst);
-        // Best-effort kill
-        if let Some(pid) = *self.inner.child_id.lock() {
+        let pid = *self.inner.child_id.lock();
+        let close = async {
+            let _ = self.cancel().await;
+            *self.inner.stdin.lock().await = None;
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(350), close).await;
+        if let Some(pid) = pid {
             kill_pid(pid);
         }
     }
@@ -603,7 +623,7 @@ impl AcpClient {
             60
         };
         match tokio::time::timeout(std::time::Duration::from_secs(timeout_s), rx).await {
-            Ok(Ok(res)) => res,
+            Ok(Ok(res)) => res.with_context(|| method.to_owned()),
             Ok(Err(_)) => Err(anyhow!("request channel closed for {method}")),
             Err(_) => {
                 self.inner.pending.lock().remove(&id);
@@ -658,7 +678,7 @@ impl ClientInner {
                 if let Some(id) = id {
                     if let Some(tx) = self.pending.lock().remove(&id) {
                         if let Some(err) = resp.error {
-                            let _ = tx.send(Err(anyhow!("RPC {}: {}", err.code, err.message)));
+                            let _ = tx.send(Err(err.into()));
                         } else {
                             let _ = tx.send(Ok(resp.result.unwrap_or(Value::Null)));
                         }
@@ -718,7 +738,8 @@ impl ClientInner {
 
                 // Auto-approve at the RPC layer (official ACP: client MAY auto-allow).
                 // Never park the agent waiting for a UI frame — that freezes tools mid-turn.
-                if self.always_approve.load(Ordering::Relaxed) {
+                let always_approve = *self.bound_mode.lock() == Some(AgentMode::AlwaysApprove);
+                if always_approve {
                     let opt = pick_allow_option_id(&options).unwrap_or_else(|| {
                         options
                             .first()

@@ -67,6 +67,22 @@ pub(crate) fn is_foreground(frame: &eframe::Frame) -> bool {
 }
 
 #[cfg(windows)]
+pub(crate) fn post_close(ctx: &egui::Context) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IsWindowVisible, PostMessageW, ShowWindowAsync, SW_SHOWNOACTIVATE, WM_CLOSE,
+    };
+    let window = ctx.data(|d| d.get_temp::<(isize, bool, u32)>(chrome_id()));
+    window.is_some_and(|(hwnd, _, _)| unsafe {
+        let hwnd = hwnd as _;
+        // A hidden viewport needs a paint to handle its close request.
+        if IsWindowVisible(hwnd) == 0 {
+            ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+        }
+        PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0
+    })
+}
+
+#[cfg(windows)]
 fn apply_windows(frame: &eframe::Frame, ctx: &egui::Context) {
     use crate::ui::theme;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};

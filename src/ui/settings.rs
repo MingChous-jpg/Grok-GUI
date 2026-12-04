@@ -1,7 +1,7 @@
 //! Settings — redesigned workbench panel (left nav + clean form sections).
 
 use crate::config::{
-    effort_label, normalize_effort, resolve_grok_binary, Accent, AgentMode, AppConfig, MODELS,
+    resolve_grok_binary, Accent, AgentMode, AppConfig, MODELS,
 };
 use crate::local::install::{probe_status, probe_status_fast, CliInstallStatus, INSTALL_URL};
 use crate::local::skills::{self, SkillEntry};
@@ -32,7 +32,7 @@ impl SettingsTab {
         match self {
             Self::Appearance => s.tab_appearance,
             Self::Agent => s.tab_agent,
-            Self::Providers => super::desktop::tr("Agent / API providers", "Agent / API 供应商"),
+            Self::Providers => super::desktop::tr("API configuration", "API 配置"),
             Self::Cli => s.tab_cli,
             Self::Skills => s.tab_skills,
             Self::Advanced => s.tab_advanced,
@@ -89,7 +89,6 @@ pub struct SettingsState {
     pub grok_path: String,
     pub cwd: String,
     pub model: String,
-    pub effort: String,
     pub permission_mode: String,
     pub dark_mode: bool,
     pub system_theme: bool,
@@ -107,8 +106,6 @@ pub struct SettingsState {
     pub extra_args: String,
     /// Editable display name (sanitized on save).
     pub user_display_name: String,
-    /// Local image path for chat avatar.
-    pub user_avatar_path: String,
     /// Check GitHub Releases for desktop app updates on startup.
     pub check_updates_on_startup: bool,
     pub show_tray: bool,
@@ -137,7 +134,6 @@ impl SettingsState {
             grok_path: app.grok_path.clone(),
             cwd: app.cwd.clone(),
             model: app.model.clone(),
-            effort: normalize_effort(&app.effort).to_string(),
             permission_mode: app.agent_mode().id().to_string(),
             dark_mode: app.dark_mode,
             system_theme: app.system_theme,
@@ -153,7 +149,6 @@ impl SettingsState {
             enter_to_send: app.enter_to_send,
             extra_args: app.extra_args_line(),
             user_display_name: app.user_display_name.clone(),
-            user_avatar_path: app.user_avatar_path.clone(),
             check_updates_on_startup: app.check_updates_on_startup,
             show_tray: app.show_tray,
             close_to_tray: app.close_to_tray,
@@ -175,7 +170,6 @@ impl SettingsState {
         self.grok_path = app.grok_path.clone();
         self.cwd = app.cwd.clone();
         self.model = app.model.clone();
-        self.effort = normalize_effort(&app.effort).to_string();
         self.permission_mode = app.agent_mode().id().to_string();
         self.dark_mode = app.dark_mode;
         self.system_theme = app.system_theme;
@@ -191,7 +185,6 @@ impl SettingsState {
         self.enter_to_send = app.enter_to_send;
         self.extra_args = app.extra_args_line();
         self.user_display_name = app.user_display_name.clone();
-        self.user_avatar_path = app.user_avatar_path.clone();
         self.check_updates_on_startup = app.check_updates_on_startup;
         self.show_tray = app.show_tray;
         self.close_to_tray = app.close_to_tray;
@@ -780,27 +773,6 @@ fn tab_appearance(ui: &mut Ui, state: &mut SettingsState, actions: &mut Settings
                     .hint_text(s.display_name_hint),
             );
         });
-        row_divider(ui);
-        row_content(ui, s.avatar_image, s.avatar_unset_hint, 199.0, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                let name = AppConfig::avatar_letter(&state.user_display_name);
-                icons::user_avatar_ex(ui, 30.0, &name, Some(&state.user_avatar_path));
-                if ghost_button(ui, s.choose_image).clicked() {
-                    if let Some(p) = rfd::FileDialog::new()
-                        .add_filter(
-                            s.images_filter,
-                            &["png", "jpg", "jpeg", "gif", "webp", "bmp"],
-                        )
-                        .pick_file()
-                    {
-                        state.user_avatar_path = p.display().to_string();
-                    }
-                }
-                if !state.user_avatar_path.is_empty() && ghost_button(ui, s.clear).clicked() {
-                    state.user_avatar_path.clear();
-                }
-            });
-        });
     });
 
     section(ui, s.font_size, "", |ui| {
@@ -908,51 +880,6 @@ fn tab_agent(ui: &mut Ui, state: &mut SettingsState, actions: &mut SettingsActio
         },
     );
 
-    section(
-        ui,
-        crate::i18n::t().effort_heading,
-        crate::i18n::t().effort_hint,
-        |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                for (id, label) in crate::config::effort_choices() {
-                    let active = normalize_effort(&state.effort) == id;
-                    let fill = if active {
-                        theme::SELECTED()
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-                    let resp = ui.add(
-                        egui::Button::new(RichText::new(label).size(12.5).color(if active {
-                            theme::TEXT()
-                        } else {
-                            theme::TEXT_2()
-                        }))
-                        .fill(fill)
-                        .stroke(if active {
-                            egui::Stroke::NONE
-                        } else {
-                            egui::Stroke::new(1.0, theme::DIVIDER())
-                        })
-                        .corner_radius(8)
-                        .min_size(egui::vec2(88.0, 32.0)),
-                    );
-                    if resp.clicked() {
-                        state.effort = id.to_string();
-                    }
-                }
-            });
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(crate::i18n::current_effort_line(
-                    effort_label(&state.effort),
-                    normalize_effort(&state.effort),
-                ))
-                .size(12.0)
-                .color(theme::TEXT_3()),
-            );
-        },
-    );
 
     section(
         ui,

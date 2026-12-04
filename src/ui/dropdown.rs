@@ -8,49 +8,38 @@ pub fn is_open(ui: &Ui, id: Id) -> bool {
     ui.memory(|memory| memory.is_popup_open(id))
 }
 
-pub fn trigger(ui: &mut Ui, id: Id, label: RichText, filled: bool) -> Response {
+pub fn trigger(ui: &mut Ui, id: Id, label: impl Into<String>) -> Response {
     let open = is_open(ui, id);
-    ui.scope(|ui| {
-        ui.spacing_mut().button_padding = vec2(10.0, 4.0);
-        let widgets = &mut ui.visuals_mut().widgets;
-        widgets.inactive.weak_bg_fill = if open {
-            theme::SELECTED()
-        } else if filled {
-            theme::SURFACE_2()
-        } else {
-            Color32::TRANSPARENT
-        };
-        widgets.hovered.weak_bg_fill = if open {
-            theme::SELECTED()
-        } else {
-            theme::HOVER()
-        };
-        widgets.active.weak_bg_fill = theme::SELECTED();
-        for widget in [
-            &mut widgets.inactive,
-            &mut widgets.hovered,
-            &mut widgets.active,
-            &mut widgets.open,
-        ] {
-            widget.bg_stroke = Stroke::NONE;
-            widget.expansion = 0.0;
+    let color = theme::TEXT_2();
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.into(), FontId::proportional(11.5), color);
+    let (_, rect) = ui.allocate_space(vec2(galley.size().x + 20.0, 26.0));
+    let response = ui.interact(rect, id.with("trigger"), Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), galley.text())
+    });
+    if ui.is_rect_visible(rect) {
+        if open || response.is_pointer_button_down_on() {
+            ui.painter().rect_filled(rect, 8, theme::SELECTED());
+        } else if response.hovered() {
+            ui.painter().rect_filled(rect, 8, theme::HOVER());
         }
-        let response = ui.add(
-            egui::Button::new(label)
-                .corner_radius(8)
-                .min_size(vec2(0.0, 26.0)),
-        );
         if response.has_focus() {
             ui.painter().rect_stroke(
-                response.rect,
+                rect,
                 8,
                 Stroke::new(1.0_f32, theme::RING()),
                 StrokeKind::Inside,
             );
         }
-        response.on_hover_cursor(egui::CursorIcon::PointingHand)
-    })
-    .inner
+        if !galley.is_empty() {
+            // Align the rendered glyphs: uppercase badges and model names have different descenders.
+            let pos = rect.center() - galley.mesh_bounds.center().to_vec2();
+            ui.painter().galley(pos, galley, color);
+        }
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 pub enum Placement {

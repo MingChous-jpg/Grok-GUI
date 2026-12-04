@@ -18,7 +18,6 @@ pub enum Target {
     Disconnect,
     Model(String),
     Provider(String),
-    Effort(String),
     Session(String),
     Project(String),
 }
@@ -35,7 +34,7 @@ impl Group {
     fn label(self) -> &'static str {
         match self {
             Self::Commands => tr("Commands", "快捷命令"),
-            Self::Agent => tr("Providers, models and effort", "供应商、模型与强度"),
+            Self::Agent => tr("Providers and models", "供应商与模型"),
             Self::Projects => tr("Projects", "项目"),
             Self::Sessions => tr("Recent sessions", "历史会话"),
         }
@@ -63,7 +62,6 @@ pub struct Sources<'a> {
     pub providers: &'a [(String, String)],
     pub provider: &'a str,
     pub model: &'a str,
-    pub effort: &'a str,
     pub can_change_agent: bool,
     pub can_connect: bool,
     pub can_disconnect: bool,
@@ -342,20 +340,6 @@ fn entries(state: &Sources<'_>, query: &str) -> Vec<Entry> {
             false,
         );
     }
-    for (effort, label) in crate::config::effort_choices() {
-        let title = format!("{} · {label}", tr("Effort", "强度"));
-        add(
-            Target::Effort(effort.into()),
-            &title,
-            Group::Agent,
-            &format!("reasoning {effort} 推理"),
-            IconKind::Sliders,
-            None,
-            effort == state.effort,
-            state.can_change_agent,
-            false,
-        );
-    }
     let mut projects = std::collections::HashSet::new();
     for cwd in std::iter::once(state.current_project).chain(
         state
@@ -425,7 +409,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn palette_groups_bilingual_commands_model_effort_project_and_history() {
+    fn palette_groups_bilingual_commands_model_project_and_history() {
         let sessions = [LocalSession {
             pinned: false,
             id: "id-1".into(),
@@ -449,7 +433,6 @@ mod tests {
             providers: &providers,
             provider: "vendor",
             model: "grok-build",
-            effort: "medium",
             can_change_agent: true,
             can_connect: true,
             can_disconnect: false,
@@ -473,9 +456,6 @@ mod tests {
         assert!(entries(&sources, "grk-bld")
             .iter()
             .any(|item| item.target == Target::Model("grok-build".into()) && item.current));
-        assert!(entries(&sources, "medium")
-            .iter()
-            .any(|item| item.target == Target::Effort("medium".into()) && item.current));
         assert!(entries(&sources, "rep rnd")
             .iter()
             .any(|item| item.target == Target::Session("id-1".into())));

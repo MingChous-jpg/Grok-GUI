@@ -366,6 +366,7 @@ pub struct Strings {
     pub onboarding_install: &'static str,
     pub onboarding_installing: &'static str,
     pub onboarding_login: &'static str,
+    pub onboarding_configure_key: &'static str,
     pub onboarding_check_again: &'static str,
     pub onboarding_login_opened: &'static str,
     pub onboarding_ready: &'static str,
@@ -396,7 +397,6 @@ pub struct Strings {
     pub reset: &'static str,
     pub clear: &'static str,
     pub browse: &'static str,
-    pub choose_image: &'static str,
     pub attach: &'static str,
     pub attach_tip: &'static str,
     pub paste_image: &'static str,
@@ -589,8 +589,6 @@ pub struct Strings {
     pub profile_hint: &'static str,
     pub display_name: &'static str,
     pub display_name_hint: &'static str,
-    pub avatar_image: &'static str,
-    pub avatar_unset_hint: &'static str,
     pub font_size: &'static str,
     pub font_scale: &'static str,
     pub chat_experience: &'static str,
@@ -675,6 +673,8 @@ pub struct Strings {
     pub status_ready: &'static str,
     pub status_login_opened: &'static str,
     pub status_login_failed: &'static str,
+    pub status_login_network_failed: &'static str,
+    pub status_login_missing_credentials: &'static str,
     pub yolo_on: &'static str,
     pub yolo_off: &'static str,
     pub cli_missing_banner: &'static str,
@@ -798,6 +798,7 @@ pub struct Strings {
     pub restore_failed: &'static str,
     pub import_failed: &'static str,
     pub prompt_failed: &'static str,
+    pub prompt_service_unavailable: &'static str,
     pub thought_truncated: &'static str,
     pub tools_summary: &'static str,
     // Updates
@@ -854,24 +855,25 @@ s! {
     night_tip: "Dark appearance", "深色外观",
     login: "Login", "登录",
     onboarding_title: "Set up Grok GUI", "开始使用 Grok GUI",
-    onboarding_subtitle: "This app is a visual client for Grok Build CLI. Install and sign in once to continue.",
-        "这是 Grok Build CLI 的可视化客户端。完成安装并登录后即可使用。",
+    onboarding_subtitle: "Connect Grok Build CLI to your Grok account or an API provider.",
+        "为 Grok Build CLI 选择 Grok 账号或 API 供应商。",
     onboarding_cli_step: "1 · Grok CLI", "1 · Grok CLI",
     onboarding_cli_ready: "Installed and ready", "已安装，可用",
     onboarding_cli_missing: "Not found on this computer", "这台电脑尚未安装",
-    onboarding_auth_step: "2 · Account", "2 · 账号",
-    onboarding_auth_ready: "Signed in to Grok CLI", "Grok CLI 已登录",
-    onboarding_auth_missing: "Sign in is required before chatting", "开始聊天前需要登录",
+    onboarding_auth_step: "2 · Connection", "2 · 连接方式",
+    onboarding_auth_ready: "Connection configured", "已配置连接方式",
+    onboarding_auth_missing: "Sign in to Grok or enter a provider API key.", "登录 Grok，或配置中转站／第三方 API 密钥。",
     onboarding_install: "Install Grok CLI", "安装 Grok CLI",
     onboarding_installing: "Installing Grok CLI…", "正在安装 Grok CLI…",
     onboarding_login: "Sign in to Grok CLI", "登录 Grok CLI",
+    onboarding_configure_key: "Configure API key", "配置 API 密钥",
     onboarding_check_again: "Check again", "重新检测",
     onboarding_login_opened: "Complete sign-in in your browser, then return here.",
         "请在浏览器完成登录，然后返回这里。",
     onboarding_ready: "Everything is ready. Connecting…", "准备完成，正在连接…",
     onboarding_advanced: "Advanced settings", "高级设置",
-    onboarding_required: "Installation and sign-in are required to use this client.",
-        "使用此客户端前必须完成安装与登录。",
+    onboarding_required: "Install Grok CLI and choose a connection method.",
+        "请安装 Grok CLI 并选择连接方式。",
     process: "Process", "进程",
     process_running: "Running", "运行中",
     process_disconnected: "Disconnected", "已断开",
@@ -897,7 +899,6 @@ s! {
     reset: "Reset", "重置",
     clear: "Clear", "清除",
     browse: "Browse", "浏览",
-    choose_image: "Choose image…", "选择图片…",
     attach: "Attach", "附件",
     attach_tip: "Attach · drop · Ctrl+V", "附件 · 拖放 · Ctrl+V",
     paste_image: "Paste image", "粘贴图",
@@ -1101,13 +1102,9 @@ s! {
     reduce_motion: "Reduce motion", "减少动态效果",
     reduce_motion_hint: "Limit movement in transitions and controls", "减弱页面与控件的过渡动画",
     profile: "Profile", "个人资料",
-    profile_hint: "Name and avatar next to your messages; long names are truncated",
-        "聊天区显示的名称与头像；过长名称会自动截断",
+    profile_hint: "Shown when hovering over your messages", "悬停在自己的消息上时显示名称",
     display_name: "Display name", "显示名称",
     display_name_hint: "e.g. Me / Alex", "例如：我 / Alex",
-    avatar_image: "Avatar image", "头像图片",
-    avatar_unset_hint: "When empty, a letter badge from your name is used",
-        "未设置时使用名称首字圆形徽章",
     font_size: "Font size", "字号",
     font_scale: "Scale", "缩放",
     chat_experience: "Chat experience", "对话体验",
@@ -1203,6 +1200,10 @@ s! {
     status_login_opened: "Waiting for browser sign-in…", "正在等待浏览器登录…",
     status_login_failed: "Browser sign-in did not complete. Update Grok CLI and try again, or set an API key in Settings.",
         "浏览器登录未完成。请更新 Grok CLI 后重试，或在设置中配置 API Key。",
+    status_login_network_failed: "Grok CLI couldn't reach the sign-in server. Check your network or proxy and try again.",
+        "Grok CLI 无法连接登录服务器。请检查网络或代理后重试。",
+    status_login_missing_credentials: "Grok CLI finished without saving new sign-in credentials. Please try signing in again.",
+        "Grok CLI 已结束登录，但未保存新凭据。请重新登录。",
     yolo_on: "Auto-approve tools enabled", "已开启自动批准工具",
     yolo_off: "Auto-approve tools disabled", "已关闭自动批准工具",
     cli_missing_banner: "grok CLI not found — install it from Settings",
@@ -1360,7 +1361,9 @@ s! {
     rename_failed: "Rename failed", "重命名失败",
     restore_failed: "Restore failed", "恢复失败",
     import_failed: "Import failed", "导入失败",
-    prompt_failed: "Prompt failed", "prompt 失败",
+    prompt_failed: "Prompt failed", "发送失败",
+    prompt_service_unavailable: "The provider is temporarily unavailable. Try again in a moment.",
+        "供应商暂时不可用，请稍后重试。",
     thought_truncated: "…(thinking truncated)", "…(思考过长已截断)",
     tools_summary: "tool calls", "个工具调用",
 }
@@ -1422,7 +1425,13 @@ pub fn import_failed_e(e: impl std::fmt::Display) -> String {
 pub fn attach_save_failed_e(e: impl std::fmt::Display) -> String {
     format!("{}: {e:#}", t().attach_save_failed)
 }
-pub fn prompt_failed_e(e: impl std::fmt::Display) -> String {
+pub(crate) fn prompt_failed_e(e: anyhow::Error) -> String {
+    if let Some(status @ (502..=504)) = e
+        .downcast_ref::<crate::acp::JsonRpcError>()
+        .and_then(crate::acp::JsonRpcError::http_status)
+    {
+        return format!("{} (HTTP {status})", t().prompt_service_unavailable);
+    }
     format!("{}: {e:#}", t().prompt_failed)
 }
 pub fn drop_image_failed_e(e: impl std::fmt::Display) -> String {
@@ -1459,6 +1468,7 @@ pub fn tools_summary_line(n: usize, titles: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::Locale;
+    use anyhow::Context as _;
 
     #[test]
     fn chinese_bcp47_variants_resolve_to_chinese() {
@@ -1466,5 +1476,29 @@ mod tests {
         assert_eq!(Locale::from_str("zh-Hans-CN"), Locale::Zh);
         assert_eq!(Locale::from_str("zh_TW"), Locale::Zh);
         assert_eq!(Locale::from_str("en-US"), Locale::En);
+    }
+
+    #[test]
+    fn prompt_errors_distinguish_provider_outages_from_rejected_parameters() {
+        let response: crate::acp::JsonRpcError = serde_json::from_value(serde_json::json!({
+            "code": -32603,
+            "message": "Internal error",
+            "data": { "message": "API error (status 503 Service Unavailable)", "http_status": 503 }
+        }))
+        .unwrap();
+        let error = Err::<(), _>(response).context("session/prompt").unwrap_err();
+        let message = super::prompt_failed_e(error);
+        assert!(message.contains(super::t().prompt_service_unavailable));
+        assert!(message.contains("HTTP 503"));
+
+        let response = crate::acp::JsonRpcError {
+            code: -32602,
+            message: "Invalid params".into(),
+            data: Some(serde_json::json!("unknown mode id: auto")),
+        };
+        let error = Err::<(), _>(response).context("session/set_mode").unwrap_err();
+        let message = super::prompt_failed_e(error);
+        assert!(message.contains("session/set_mode: RPC -32602"));
+        assert!(!message.contains("HTTP"));
     }
 }

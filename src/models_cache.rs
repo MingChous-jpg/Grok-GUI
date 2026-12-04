@@ -29,7 +29,8 @@ pub struct ModelsCache {
     pub path: Option<PathBuf>,
 }
 
-static CACHE: Mutex<Option<(Instant, ModelsCache)>> = Mutex::new(None);
+// The disk catalog expires. A catalog sent by the agent stays until the provider changes.
+static CACHE: Mutex<Option<(Option<Instant>, ModelsCache)>> = Mutex::new(None);
 const TTL: Duration = Duration::from_secs(30);
 
 fn cache_paths() -> Vec<PathBuf> {
@@ -50,7 +51,7 @@ fn cache_paths() -> Vec<PathBuf> {
 pub fn load_models_cache() -> ModelsCache {
     if let Ok(guard) = CACHE.lock() {
         if let Some((at, ref c)) = *guard {
-            if at.elapsed() < TTL {
+            if at.is_none_or(|at| at.elapsed() < TTL) {
                 return c.clone();
             }
         }
@@ -65,12 +66,12 @@ pub fn load_models_cache() -> ModelsCache {
     }
 
     if let Ok(mut guard) = CACHE.lock() {
-        *guard = Some((Instant::now(), best.clone()));
+        *guard = Some((Some(Instant::now()), best.clone()));
     }
     best
 }
 
-/// Force re-read on next access (after model switch / CLI refresh).
+/// Drop the current provider's catalog.
 pub fn invalidate_models_cache() {
     if let Ok(mut guard) = CACHE.lock() {
         *guard = None;
@@ -128,7 +129,7 @@ pub fn merge_live_catalog(
         }
     }
     if let Ok(mut guard) = CACHE.lock() {
-        *guard = Some((Instant::now(), cache));
+        *guard = Some((None, cache));
     }
 }
 
@@ -277,6 +278,88 @@ pub fn catalog_model_ids() -> Vec<String> {
     ids
 }
 
+#[derive(Default)]
+pub(crate) struct Reasoning {
+    pub choices: Vec<String>,
+    pub default: Option<String>,
+    pub multi_agent: bool,
+}
+
+impl Reasoning {
+    pub fn official(model: &str, backend: Option<crate::providers::Backend>) -> Option<Self> {
+        let model = model.trim().rsplit('/').next()?.to_ascii_lowercase();
+        let model = model.strip_suffix("-latest").unwrap_or(&model);
+        let (choices, default, multi_agent): (&[&str], _, _) = match model {
+            "grok-4.7" | "grok-4.7-fast" | "grok-4.6" => {
+                (&["low", "medium", "high", "xhigh"], Some("high"), false)
+            }
+            "grok-4.5" => (&["low", "medium", "high"], Some("high"), false),
+            // Grok 4.3 also accepts `none` via HTTP. Grok CLI 1.0.100 omits it
+            // from the request, so only expose the levels the CLI can apply.
+            "grok-4.3" => (&["low", "medium"], Some("low"), false),
+            "grok-4.20-multi-agent" | "grok-4.20-multi-agent-0309" => {
+                if backend.is_none_or(|backend| backend == crate::providers::Backend::Responses) {
+                    // Low/medium both select 4 agents; high/xhigh both select 16.
+                    (&["low", "high"], None, true)
+                } else {
+                    (&[], None, true)
+                }
+            }
+            "grok-4.20"
+            | "grok-4.20-0309"
+            | "grok-4.20-reasoning"
+            | "grok-4.20-non-reasoning"
+            | "grok-4.20-0309-reasoning"
+            | "grok-4.20-0309-non-reasoning" => (&[], None, false),
+            _ => return None,
+        };
+        Some(Self {
+            choices: choices.iter().map(|choice| (*choice).to_owned()).collect(),
+            default: default.map(str::to_owned),
+            multi_agent,
+        })
+    }
+
+    pub fn for_model(model: &str, backend: Option<crate::providers::Backend>) -> Self {
+        if let Some(official) = Self::official(model, backend) {
+            return official;
+        }
+        let model = model.trim();
+        if model.is_empty() {
+            return Self::default();
+        }
+        let cache = load_models_cache();
+        let Some(info) = cache.models.get(model) else {
+            return Self::default();
+        };
+        let choices = info
+            .reasoning_efforts
+            .iter()
+            .filter(|effort| !matches!(effort.as_str(), "auto" | "none"))
+            .cloned()
+            .collect();
+        Self {
+            choices,
+            default: info.default_effort.clone(),
+            multi_agent: false,
+        }
+    }
+
+    pub fn selected<'a>(&self, config: &'a crate::config::AppConfig) -> Option<&'a str> {
+        let value = config.model_efforts.get(config.model.trim())?;
+        self.choices.contains(value).then_some(value.as_str())
+    }
+
+    pub fn effective<'a>(&'a self, config: &'a crate::config::AppConfig) -> Option<&'a str> {
+        self.selected(config).or_else(|| {
+            self.default
+                .as_ref()
+                .filter(|value| self.choices.contains(value))
+                .map(String::as_str)
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -305,6 +388,61 @@ mod tests {
         assert_eq!(
             c.models.get("grok-4.5").and_then(|m| m.context_window),
             Some(500_000)
+        );
+    }
+
+    #[test]
+    fn official_reasoning_levels_follow_model_capabilities() {
+        assert_eq!(
+            Reasoning::official("grok-4.7", None).unwrap().choices,
+            ["low", "medium", "high", "xhigh"]
+        );
+        assert_eq!(
+            Reasoning::official("grok-4.5", None).unwrap().choices,
+            ["low", "medium", "high"]
+        );
+        let grok_43 = Reasoning::official("grok-4.3", None).unwrap();
+        assert_eq!(grok_43.choices, ["low", "medium"]);
+        assert_eq!(grok_43.default.as_deref(), Some("low"));
+        assert!(Reasoning::official("grok-4.20", None)
+            .unwrap()
+            .choices
+            .is_empty());
+
+        use crate::providers::Backend;
+        let model = "grok-4.20-multi-agent";
+        assert!(Reasoning::for_model(model, Some(Backend::Responses)).multi_agent);
+        assert!(Reasoning::for_model(model, Some(Backend::Chat))
+            .choices
+            .is_empty());
+    }
+
+    #[test]
+    fn stored_effort_applies_only_to_its_model_and_valid_levels() {
+        use crate::config::AppConfig;
+        let mut config = AppConfig {
+            model: "grok-4.6".into(),
+            model_efforts: [
+                ("grok-4.6".into(), "xhigh".into()),
+                ("grok-4.3".into(), "high".into()),
+            ]
+            .into_iter()
+            .collect(),
+            ..AppConfig::default()
+        };
+        assert_eq!(
+            Reasoning::for_model(&config.model, None).effective(&config),
+            Some("xhigh")
+        );
+        config.model = "grok-4.3".into();
+        assert_eq!(
+            Reasoning::for_model(&config.model, None).effective(&config),
+            Some("low")
+        );
+        config.model = "grok-4.5".into();
+        assert_eq!(
+            Reasoning::for_model(&config.model, None).effective(&config),
+            Some("high")
         );
     }
 }

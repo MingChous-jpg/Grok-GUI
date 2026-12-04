@@ -196,6 +196,9 @@ impl GrokApp {
     }
 
     pub(super) fn toggle_sidebar(&mut self, ctx: &egui::Context, compact: bool) {
+        if self.workspace == Workspace::Settings {
+            return;
+        }
         if self
             .rename_draft
             .as_ref()
@@ -455,7 +458,6 @@ impl GrokApp {
                 providers: &providers,
                 provider: &self.providers.active,
                 model: &self.config.model,
-                effort: normalize_effort(&self.config.effort),
                 can_change_agent,
                 can_connect: can_change_agent
                     && !self.store.is_connecting()
@@ -500,9 +502,6 @@ impl GrokApp {
                 quick_search::Target::Provider(id) => self.switch_provider(&ctx, &id),
                 quick_search::Target::Model(model) => {
                     self.update_agent_selection(&ctx, Some(model), None)
-                }
-                quick_search::Target::Effort(effort) => {
-                    self.update_agent_selection(&ctx, None, Some(effort))
                 }
                 quick_search::Target::Session(id) => {
                     if let Some(session) = self

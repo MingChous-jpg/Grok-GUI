@@ -54,6 +54,10 @@ pub struct Provider {
     pub backend: Backend,
     pub models: Vec<Model>,
     pub model: String,
+    #[serde(default)]
+    pub auto_models: bool,
+    #[serde(default)]
+    pub discovered_models: Vec<String>,
     pub balance: Option<f64>,
     pub quota: Option<f64>,
     pub calibrated_at: DateTime<Utc>,
@@ -77,6 +81,8 @@ impl Provider {
             backend: Backend::Chat,
             models: vec![Model::default()],
             model: String::new(),
+            auto_models: false,
+            discovered_models: Vec::new(),
             balance: None,
             quota: None,
             calibrated_at: Utc::now(),
@@ -136,6 +142,24 @@ impl Provider {
             && self.billing_user == other.billing_user
     }
 
+    pub(crate) fn same_model_target(&self, other: &Self) -> bool {
+        self.base_url == other.base_url && self.key == other.key && self.backend == other.backend
+    }
+
+    pub(crate) fn model_ids(&self) -> impl Iterator<Item = &str> {
+        self.models.iter().map(|entry| entry.name.as_str()).chain(
+            self.discovered_models.iter().filter(|name| self.auto_models
+                && !self.models.iter().any(|manual| manual.name == **name)).map(String::as_str),
+        )
+    }
+
+    pub(crate) fn reconcile_model(&mut self) {
+        if !self.model_ids().any(|name| name == self.model) {
+            let first = self.model_ids().next().unwrap_or_default().to_owned();
+            self.model = first;
+        }
+    }
+
     pub(crate) fn has_billing_token(&self) -> bool {
         !self.billing_token.is_empty()
     }
@@ -189,6 +213,11 @@ impl Provider {
             .to_owned();
         url.set_path(&path);
         self.base_url = url.as_str().trim_end_matches('/').to_owned();
+        if self.auto_models {
+            self.models.retain(|model| !model.name.trim().is_empty() || model.rates.is_some());
+        } else {
+            self.discovered_models.clear();
+        }
         let mut names = std::collections::HashSet::new();
         for model in &mut self.models {
             model.name = model.name.trim().to_owned();
@@ -196,12 +225,10 @@ impl Provider {
                 bail!("模型名称不能为空或重复");
             }
         }
-        if self.models.is_empty() {
+        if self.models.is_empty() && !self.auto_models {
             bail!("至少添加一个模型");
         }
-        if !self.models.iter().any(|model| model.name == self.model) {
-            self.model.clone_from(&self.models[0].name);
-        }
+        self.reconcile_model();
         Ok(())
     }
 }
@@ -266,7 +293,7 @@ impl Providers {
             || self
                 .entries
                 .iter()
-                .any(|entry| entry.id == id && entry.has_key())
+                .any(|entry| entry.id == id && entry.has_key() && !entry.model.is_empty())
         {
             self.active = id.to_owned();
             true
@@ -279,6 +306,7 @@ impl Providers {
 pub(crate) struct Runtime {
     home: PathBuf,
     key: String,
+    pub(crate) backend: Backend,
 }
 
 impl Runtime {
@@ -311,15 +339,23 @@ impl Runtime {
             }
         }
         let mut models = toml::Table::new();
-        for entry in &provider.models {
+        for name in provider.model_ids() {
             let mut model = toml::Table::new();
             for (name, value) in [
-                ("model", entry.name.as_str()),
+                ("model", name),
                 ("base_url", provider.base_url.as_str()),
                 ("api_backend", provider.backend.config_value()),
                 ("env_key", KEY_ENV),
             ] {
                 model.insert(name.to_owned(), value.into());
+            }
+            if let Some(reasoning) =
+                crate::models_cache::Reasoning::official(name, Some(provider.backend))
+            {
+                model.insert(
+                    "supports_reasoning_effort".into(),
+                    (!reasoning.choices.is_empty()).into(),
+                );
             }
             if provider.backend == Backend::Messages {
                 model.insert(
@@ -337,7 +373,7 @@ impl Runtime {
                     ),
                 );
             }
-            models.insert(entry.name.clone(), toml::Value::Table(model));
+            models.insert(name.to_owned(), toml::Value::Table(model));
         }
         let config = toml::Table::from_iter([
             ("model".into(), toml::Value::Table(models)),
@@ -354,6 +390,7 @@ impl Runtime {
         Ok(Self {
             home,
             key: provider.key()?,
+            backend: provider.backend,
         })
     }
 

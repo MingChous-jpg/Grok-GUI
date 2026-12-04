@@ -57,6 +57,57 @@ pub(crate) enum FetchError {
     Unsupported,
 }
 
+pub(crate) fn fetch_models(base_url: &str, key: &str, anthropic: bool) -> Result<Vec<String>, FetchError> {
+    let base = Url::parse(base_url).map_err(|_| FetchError::Unsupported)?;
+    if !matches!(base.scheme(), "https" | "http") || base.host().is_none()
+        || !base.username().is_empty() || base.password().is_some()
+    {
+        return Err(FetchError::Unsupported);
+    }
+    if key.is_empty() {
+        return Err(FetchError::Credentials);
+    }
+    let path = base.path().trim_end_matches('/');
+    let path = if path.ends_with("/models") {
+        path.to_owned()
+    } else if path.rsplit('/').next().is_some_and(is_version) {
+        format!("{path}/models")
+    } else {
+        format!("{path}/v1/models")
+    };
+    let client = ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).redirects(0).build();
+    let mut url = endpoint(&base, &path);
+    let mut ids = std::collections::BTreeSet::new();
+    for _ in 0..8 {
+        let mut request = client.get(url.as_str()).set("Accept", "application/json");
+        request = if anthropic {
+            request.set("x-api-key", key).set("anthropic-version", "2023-06-01")
+        } else {
+            request.set("Authorization", &format!("Bearer {key}"))
+        };
+        let response = match request.call() {
+            Ok(response) if response.status() == 200 => response,
+            Ok(_) => return Err(FetchError::Unsupported),
+            Err(error) => return Err(fetch_error(error)),
+        };
+        let value = read_json(response)?;
+        let rows = value.get("data").and_then(Value::as_array).ok_or(FetchError::Unsupported)?;
+        for id in rows.iter().filter_map(|row| row.get("id")?.as_str()) {
+            let id = id.trim();
+            if !id.is_empty() && id.len() <= 200 && !id.chars().any(char::is_control) {
+                ids.insert(id.to_owned());
+            }
+        }
+        if !anthropic || value["has_more"].as_bool() != Some(true) {
+            return if ids.is_empty() { Err(FetchError::Unsupported) } else { Ok(ids.into_iter().collect()) };
+        }
+        let cursor = value["last_id"].as_str().filter(|cursor| !cursor.is_empty()).ok_or(FetchError::Unsupported)?;
+        url.set_query(None);
+        url.query_pairs_mut().append_pair("after_id", cursor);
+    }
+    Err(FetchError::Unsupported)
+}
+
 pub(crate) fn fetch(
     base_url: &str,
     key: &str,
@@ -204,11 +255,7 @@ fn get_json(
         }
         let response = match request.call() {
             Ok(response) => response,
-            Err(ureq::Error::Status(401 | 403, _)) => return Err(FetchError::Credentials),
-            Err(ureq::Error::Status(408 | 429 | 500..=599, _) | ureq::Error::Transport(_)) => {
-                return Err(FetchError::Unavailable);
-            }
-            Err(ureq::Error::Status(_, _)) => return Err(FetchError::Unsupported),
+            Err(error) => return Err(fetch_error(error)),
         };
         if (300..400).contains(&response.status()) {
             let next = response
@@ -223,18 +270,27 @@ fn get_json(
             url = next;
             continue;
         }
-        let mut bytes = Vec::new();
-        response
-            .into_reader()
-            .take(512 * 1024 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| FetchError::Unavailable)?;
-        if bytes.len() > 512 * 1024 {
-            return Err(FetchError::Unsupported);
-        }
-        return serde_json::from_slice(&bytes).map_err(|_| FetchError::Unsupported);
+        return read_json(response);
     }
     Err(FetchError::Unsupported)
+}
+
+fn fetch_error(error: ureq::Error) -> FetchError {
+    match error {
+        ureq::Error::Status(401 | 403, _) => FetchError::Credentials,
+        ureq::Error::Status(408 | 429 | 500..=599, _) | ureq::Error::Transport(_) => FetchError::Unavailable,
+        ureq::Error::Status(_, _) => FetchError::Unsupported,
+    }
+}
+
+fn read_json(response: ureq::Response) -> Result<Value, FetchError> {
+    const LIMIT: u64 = 512 * 1024;
+    let mut bytes = Vec::new();
+    response.into_reader().take(LIMIT + 1).read_to_end(&mut bytes).map_err(|_| FetchError::Unavailable)?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(FetchError::Unsupported);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| FetchError::Unsupported)
 }
 
 fn snapshot(source: Source, balance: Option<Balance>, multiplier: Option<f64>) -> Snapshot {
@@ -484,6 +540,31 @@ mod tests {
             assert_eq!(seen, routes.len());
         });
         (format!("http://{address}"), rx, job)
+    }
+
+    #[test]
+    fn model_discovery_uses_versioned_endpoint_and_bearer_key() {
+        let (base, headers, job) = mock(&[("/relay/v2/models", "200 OK", "", r#"{
+            "data":[{"id":"grok-4.7"},{"id":"grok-4.6"},{"id":"grok-4.7"},{"id":""}]
+        }"#)]);
+        let models = fetch_models(&format!("{base}/relay/v2"), "fixture-key", false).unwrap();
+        assert_eq!(models, ["grok-4.6", "grok-4.7"]);
+        assert!(headers.recv().unwrap().1.contains("authorization: bearer fixture-key"));
+        job.join().unwrap();
+    }
+
+    #[test]
+    fn anthropic_model_discovery_follows_cursor_with_backend_headers() {
+        let (base, headers, job) = mock(&[
+            ("/v1/models", "200 OK", "", r#"{"data":[{"id":"grok-4.6"}],"has_more":true,"last_id":"page/1"}"#),
+            ("/v1/models?after_id=page%2F1", "200 OK", "", r#"{"data":[{"id":"grok-4.7"}],"has_more":false}"#),
+        ]);
+        assert_eq!(fetch_models(&base, "fixture-key", true).unwrap(), ["grok-4.6", "grok-4.7"]);
+        for (_, headers) in headers.iter().take(2) {
+            assert!(headers.contains("x-api-key: fixture-key"));
+            assert!(headers.contains("anthropic-version: 2023-06-01"));
+        }
+        job.join().unwrap();
     }
 
     #[test]

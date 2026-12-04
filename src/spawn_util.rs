@@ -27,6 +27,126 @@ pub fn command_piped(program: impl AsRef<OsStr>) -> Command {
     cmd
 }
 
+pub(crate) fn grok_login_command(program: impl AsRef<OsStr>) -> Command {
+    let mut cmd = command(program);
+    cmd.args(["login", "--oauth"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    windows_login_proxy::apply(&mut cmd);
+    cmd
+}
+
+#[cfg(windows)]
+mod windows_login_proxy {
+    use std::process::Command;
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::Globalization::lstrlenW;
+    use windows_sys::Win32::Networking::WinHttp::{
+        WinHttpGetIEProxyConfigForCurrentUser, WINHTTP_CURRENT_USER_IE_PROXY_CONFIG,
+    };
+
+    pub(super) fn apply(cmd: &mut Command) {
+        if ["HTTPS_PROXY", "ALL_PROXY"]
+            .iter()
+            .any(|name| std::env::var(name).is_ok_and(|value| !value.trim().is_empty()))
+        {
+            return;
+        }
+
+        let (servers, bypass) = current_user_proxy();
+        if let Some(proxy) = https_proxy(&servers) {
+            cmd.env("HTTPS_PROXY", proxy.as_str());
+            let inherited = std::env::var("NO_PROXY").unwrap_or_default();
+            let exclusions = inherited
+                .split(',')
+                .chain(bypass.split(';').filter_map(|entry| {
+                    let entry = entry.trim();
+                    // WinHTTP uses "*.domain"; the CLI's no-proxy syntax uses ".domain".
+                    let domain = entry.strip_prefix('*').unwrap_or(entry);
+                    (!domain.contains(['*', '?', '<', '>']) && (!domain.is_empty() || entry == "*"))
+                        .then_some(if entry == "*" { entry } else { domain })
+                }))
+                .chain(["localhost", "127.0.0.1", "::1"])
+                .filter(|entry| !entry.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join(",");
+            cmd.env("NO_PROXY", exclusions);
+        }
+    }
+
+    fn current_user_proxy() -> (String, String) {
+        unsafe fn take_string(ptr: *mut u16) -> String {
+            if ptr.is_null() {
+                return String::new();
+            }
+            let value =
+                String::from_utf16_lossy(std::slice::from_raw_parts(ptr, lstrlenW(ptr) as usize));
+            GlobalFree(ptr.cast());
+            value
+        }
+
+        // The three allocated strings belong to the caller even if only two are used.
+        unsafe {
+            let mut config: WINHTTP_CURRENT_USER_IE_PROXY_CONFIG = std::mem::zeroed();
+            if WinHttpGetIEProxyConfigForCurrentUser(&mut config) == 0 {
+                return Default::default();
+            }
+            let servers = take_string(config.lpszProxy);
+            let bypass = take_string(config.lpszProxyBypass);
+            if !config.lpszAutoConfigUrl.is_null() {
+                GlobalFree(config.lpszAutoConfigUrl.cast());
+            }
+            (servers, bypass)
+        }
+    }
+
+    fn https_proxy(servers: &str) -> Option<url::Url> {
+        let server = if servers.contains('=') {
+            servers.split(';').find_map(|entry| {
+                let (protocol, address) = entry.split_once('=')?;
+                protocol
+                    .trim()
+                    .eq_ignore_ascii_case("https")
+                    .then_some(address.trim())
+            })?
+        } else {
+            servers.trim()
+        };
+        let url = if server.contains("://") {
+            url::Url::parse(server).ok()?
+        } else {
+            url::Url::parse(&format!("http://{server}")).ok()?
+        };
+        (matches!(url.scheme(), "http" | "https")
+            && url.has_host()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.path() == "/"
+            && url.query().is_none()
+            && url.fragment().is_none())
+        .then_some(url)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn windows_manual_proxy_is_used_for_https_only_when_applicable() {
+        assert_eq!(
+            https_proxy("127.0.0.1:7890").unwrap().as_str(),
+            "http://127.0.0.1:7890/"
+        );
+        assert_eq!(
+            https_proxy("http=127.0.0.1:8888;HTTPS=127.0.0.1:7890")
+                .unwrap()
+                .as_str(),
+            "http://127.0.0.1:7890/"
+        );
+        assert!(https_proxy("http=127.0.0.1:8888").is_none());
+        assert!(https_proxy("").is_none());
+    }
+}
+
 /// Open a URL in the default browser without flashing a `cmd` window.
 pub fn open_url(url: &str) {
     if url.trim().is_empty() {

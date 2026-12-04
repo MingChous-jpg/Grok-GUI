@@ -2,7 +2,7 @@
 //! The in-app brand mark and wordmark are rasterized at the current DPI.
 
 use super::theme;
-use egui::{Color32, ColorImage, Id, Rect, Response, Sense, Stroke, TextureHandle, Ui, Vec2};
+use egui::{Color32, ColorImage, Id, Rect, Response, Sense, TextureHandle, Ui, Vec2};
 
 const MARK: &str = include_str!("../../assets/grok.svg");
 const WORDMARK: &str = include_str!("../../assets/grok-text.svg");
@@ -71,110 +71,6 @@ pub fn grok_logo(ui: &mut Ui, size: f32) -> Response {
 /// Assistant avatar: full Grok logo (no circular plate).
 pub fn grok_avatar(ui: &mut Ui, size: f32) {
     let _ = grok_logo(ui, size);
-}
-
-/// User avatar: custom image (circular) or letter badge.
-pub fn user_avatar(ui: &mut Ui, size: f32, letter: &str) {
-    user_avatar_ex(ui, size, letter, None);
-}
-
-/// User avatar with optional local image path (png/jpg/…); falls back to letter.
-pub fn user_avatar_ex(ui: &mut Ui, size: f32, letter: &str, image_path: Option<&str>) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-    if !ui.is_rect_visible(rect) {
-        return;
-    }
-    let r = size * 0.5;
-    let painter = ui.painter();
-    // Soft drop
-    if theme::is_dark() {
-        painter.circle_filled(
-            rect.center() + Vec2::new(0.0, 1.0),
-            r,
-            Color32::from_black_alpha(50),
-        );
-    }
-
-    if let Some(path) = image_path.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(tex) = load_user_avatar_texture(ui.ctx(), path) {
-            egui::Image::new((tex.id(), rect.size()))
-                .corner_radius(size * 0.5)
-                .paint_at(ui, rect);
-            painter.circle_stroke(rect.center(), r - 0.5, Stroke::new(1.0, theme::BORDER()));
-            return;
-        }
-    }
-
-    painter.circle_filled(rect.center(), r, theme::HOVER());
-    let glyph = if letter.is_empty() {
-        crate::i18n::t().me
-    } else {
-        letter
-    };
-    let ch: String = glyph.chars().take(1).collect();
-    painter.text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        ch,
-        egui::FontId::proportional((size * 0.44).clamp(11.0, 16.0)),
-        theme::TEXT_2(),
-    );
-}
-
-fn load_user_avatar_texture(ctx: &egui::Context, path: &str) -> Option<TextureHandle> {
-    use std::path::Path;
-    let p = Path::new(path);
-    if !p.is_file() {
-        return None;
-    }
-    // Cache key includes path + mtime so edits refresh
-    let mtime = std::fs::metadata(p)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let id = Id::new(("user_avatar_tex", path, mtime));
-    if let Some(tex) = ctx.data(|d| d.get_temp::<TextureHandle>(id)) {
-        return Some(tex);
-    }
-    let bytes = std::fs::read(p).ok()?;
-    let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
-    let (w, h) = (img.width() as usize, img.height() as usize);
-    if w == 0 || h == 0 || w > 8192 || h > 8192 {
-        return None;
-    }
-    // Center-crop to square for circular avatars
-    let side = w.min(h);
-    let x0 = (w.saturating_sub(side)) / 2;
-    let y0 = (h.saturating_sub(side)) / 2;
-    let mut square = image::RgbaImage::new(side as u32, side as u32);
-    for yy in 0..side {
-        for xx in 0..side {
-            square.put_pixel(
-                xx as u32,
-                yy as u32,
-                *img.get_pixel((x0 + xx) as u32, (y0 + yy) as u32),
-            );
-        }
-    }
-    // Downscale if huge (keep UI snappy)
-    let rgba = if side > 256 {
-        image::DynamicImage::ImageRgba8(square)
-            .resize_exact(256, 256, image::imageops::FilterType::Triangle)
-            .to_rgba8()
-    } else {
-        square
-    };
-    let (tw, th) = (rgba.width() as usize, rgba.height() as usize);
-    let color = ColorImage::from_rgba_unmultiplied([tw, th], rgba.as_raw());
-    let tex = ctx.load_texture(
-        format!("user_avatar_{mtime}"),
-        color,
-        egui::TextureOptions::LINEAR,
-    );
-    ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
-    Some(tex)
 }
 
 /// Icon button: soft hover, optically centered glyph.

@@ -162,6 +162,10 @@ fn main() {
         viewport,
         #[cfg(windows)]
         window_builder: Some(Box::new(repair_startup_viewport)),
+        // A tray menu runs its own Win32 message loop. Save and shut down
+        // before exiting rather than waiting for that loop to unwind.
+        #[cfg(windows)]
+        run_and_return: false,
         persist_window: true,
         centered: false,
         hardware_acceleration: eframe::HardwareAcceleration::Preferred,

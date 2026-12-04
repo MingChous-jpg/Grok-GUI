@@ -95,6 +95,28 @@ impl Rates {
             * multiplier
             / 1_000_000.0
     }
+
+    /// Global on-demand rates in USD per million, from docs.grok.com/developers/pricing.
+    pub fn official_grok(model: &str, prompt_tokens: u64) -> Option<Self> {
+        let model = model.trim().rsplit('/').next()?.to_ascii_lowercase();
+        let long = prompt_tokens >= 200_000;
+        let (input, cache, output) = match model.as_str() {
+            "grok-4.7" | "grok-4.7-latest" | "grok-4.6" | "grok-4.6-latest" => (2.0, 0.50, 6.0),
+            "grok-4.5" | "grok-4.5-latest" => (2.0, 0.30, 6.0),
+            "grok-4.3" | "grok-4.3-latest" | "grok-4.20" | "grok-4.20-0309"
+            | "grok-4.20-0309-reasoning" | "grok-4.20-reasoning" | "grok-4.20-reasoning-latest"
+            | "grok-4.20-0309-non-reasoning" | "grok-4.20-non-reasoning" | "grok-4.20-non-reasoning-latest"
+            | "grok-4.20-multi-agent-0309" | "grok-4.20-multi-agent" | "grok-4.20-multi-agent-latest" => (1.25, 0.20, 2.50),
+            "grok-4.7-fast" => return Some(if long {
+                Self { input: 6.0, cache: 1.50, output: 18.0 }
+            } else {
+                Self { input: 4.0, cache: 1.0, output: 12.0 }
+            }),
+            _ => return None,
+        };
+        let tier = if long { 2.0 } else { 1.0 };
+        Some(Self { input: input * tier, cache: cache * tier, output: output * tier })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -375,6 +397,15 @@ pub fn demo(today: NaiveDate) -> Vec<Request> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grok_price_uses_cache_and_long_context_before_provider_multiplier() {
+        let tokens = Tokens { input: 100_000, cache: 100_000, output: 10_000 };
+        let tier = Rates::official_grok("relay/grok-4.6", tokens.input + tokens.cache).unwrap();
+        assert!((tier.estimate(tokens, 0.5) - 0.31).abs() < 1e-10);
+        assert_eq!(Rates::official_grok("grok-4.6", 199_999).unwrap().cache, 0.50);
+        assert!(Rates::official_grok("unknown-model", 0).is_none());
+    }
     use serde_json::json;
 
     #[test]

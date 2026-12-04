@@ -28,6 +28,25 @@ pub struct JsonRpcError {
     pub data: Option<Value>,
 }
 
+impl JsonRpcError {
+    pub(crate) fn http_status(&self) -> Option<u16> {
+        let status = self.data.as_ref()?.get("http_status")?.as_u64()?;
+        (400..=599).contains(&status).then_some(status as u16)
+    }
+}
+
+impl std::fmt::Display for JsonRpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RPC {}: {}", self.code, self.message)?;
+        if let Some(status) = self.http_status() {
+            write!(f, " (HTTP {status})")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for JsonRpcError {}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JsonRpcNotification {
     pub jsonrpc: String,

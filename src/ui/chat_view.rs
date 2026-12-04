@@ -1,7 +1,7 @@
 //! Chat transcript — clean coding-agent layout (Cursor-like).
 //!
 //! Layout principles:
-//! - **User**: right-aligned bubble glued to avatar (Align::Max — never float left)
+//! - **User**: right-aligned bubble sized to its contents
 //! - **Assistant**: compact Grok header + full-width prose (no heavy card for short text)
 //! - **Tools / thoughts**: muted one-line activity; no noisy chrome
 //! - Streaming markdown; tables use custom grid
@@ -10,35 +10,12 @@ use super::icons::{self, IconKind};
 use super::theme;
 use crate::acp::{ChatImage, TimelineItem};
 use crate::attachments;
-use crate::config::AppConfig;
 use egui::emath::GuiRounding;
 use egui::{
     Align, Color32, Frame, Layout, Margin, RichText, Sense, Stroke, TextureHandle, Ui, Vec2,
 };
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use std::sync::Arc;
-
-/// Profile shown beside chat bubbles (from settings).
-#[derive(Clone, Copy)]
-pub struct ChatIdentity<'a> {
-    pub user_name: &'a str,
-    pub user_avatar_path: &'a str,
-}
-
-impl ChatIdentity<'_> {
-    pub fn from_config(cfg: &AppConfig) -> ChatIdentity<'_> {
-        // Prefer configured name; empty → localized default via static str pool.
-        let name = if cfg.user_display_name.trim().is_empty() {
-            crate::i18n::t().default_user_name
-        } else {
-            cfg.user_display_name.as_str()
-        };
-        ChatIdentity {
-            user_name: name,
-            user_avatar_path: cfg.user_avatar_path.as_str(),
-        }
-    }
-}
 
 /// Max timeline rows rendered by default (older ones collapsed).
 pub const DEFAULT_VISIBLE_ITEMS: usize = 80;
@@ -259,7 +236,7 @@ pub fn render_timeline(
     mut on_action: impl FnMut(MessageAction, &str),
     // When false, only the last DEFAULT_VISIBLE_ITEMS are shown.
     show_all_history: &mut bool,
-    identity: ChatIdentity<'_>,
+    user_name: &str,
     // One-shot: scroll so this timeline item id is at the top of the viewport.
     scroll_to_item_id: Option<&str>,
 ) {
@@ -419,7 +396,7 @@ pub fn render_timeline(
                 can_retry,
                 can_fork,
                 &mut on_action,
-                identity,
+                user_name,
             );
         });
         if let Some(shape) = highlight {
@@ -484,9 +461,19 @@ fn render_empty(ui: &mut Ui, w: f32, on_suggestion: &mut impl FnMut(String)) {
     ui.vertical_centered(|ui| {
         icons::grok_logo(ui, 38.0);
         ui.add_space(10.0);
-        ui.label(
-            RichText::new(s.empty_title).font(egui::FontId::new(25.0, fonts::heading_family())),
+        let color = ui.visuals().text_color();
+        let title = ui.painter().layout_no_wrap(
+            s.empty_title.to_owned(),
+            egui::FontId::new(25.0, fonts::heading_family()),
+            color,
         );
+        let (rect, response) = ui.allocate_exact_size(title.size(), Sense::hover());
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Label, true, s.empty_title)
+        });
+        // Center the visible glyphs so the trailing CJK punctuation does not shift the title.
+        let pos = egui::pos2(rect.center().x - title.mesh_bounds.center().x, rect.top());
+        ui.painter().galley(pos, title, color);
         ui.add_space(4.0);
         ui.label(
             RichText::new(s.empty_subtitle)
@@ -651,7 +638,7 @@ fn render_item(
     can_retry: bool,
     can_fork: bool,
     on_action: &mut impl FnMut(MessageAction, &str),
-    identity: ChatIdentity<'_>,
+    user_name: &str,
 ) {
     let p = theme::t();
     // Full reading width for prose (Cursor); tools share same left edge
@@ -665,19 +652,10 @@ fn render_item(
             files,
             ..
         } => {
-            // Right-hug layout: measure bubble width, spacer on the left.
-            // (RTL + Align::Min used to dump short text like "行" to the far left.)
-            let bubble_max = (col_w * 0.74).min(520.0).min(col_w - 37.0).max(48.0);
+            let bubble_max = (col_w * 0.74).min(520.0);
             let on_bubble = theme::on_user_bubble();
-            let letter = AppConfig::avatar_letter(identity.user_name);
-            let avatar_path = if identity.user_avatar_path.trim().is_empty() {
-                None
-            } else {
-                Some(identity.user_avatar_path)
-            };
-            let avatar_sz = 28.0;
-            let gap = 9.0;
-            let pad_x = 22.0; // Both inner margins and the 1pt outline.
+            let margin = Margin::symmetric(14, 10);
+            let pad_x = f32::from(margin.left) + f32::from(margin.right);
             let font = egui::FontId::proportional(14.0);
             let text_w = if text.is_empty() {
                 0.0
@@ -702,22 +680,15 @@ fn render_item(
             };
             let inner_width = text_w.max(attach_w).min(bubble_max - pad_x).max(1.0);
             let bubble_w = inner_width + pad_x;
-            let row_w = bubble_w + gap + avatar_sz;
-            let left_pad = (col_w - row_w).max(0.0);
+            let left_pad = (col_w - bubble_w).max(0.0);
 
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 ui.add_space(left_pad);
-                Frame::NONE
+                let bubble = Frame::NONE
                     .fill(p.user_bubble)
-                    .stroke(Stroke::new(1.0, p.user_bubble_border))
-                    .inner_margin(Margin::symmetric(10, 8))
-                    .corner_radius(egui::CornerRadius {
-                        nw: 14,
-                        ne: 4,
-                        sw: 14,
-                        se: 14,
-                    })
+                    .inner_margin(margin)
+                    .corner_radius(18)
                     .show(ui, |ui| {
                         ui.vertical(|ui| {
                             ui.set_width(inner_width);
@@ -762,17 +733,13 @@ fn render_item(
                             }
                         });
                     });
-                ui.add_space(gap);
-                ui.scope(|ui| {
-                    icons::user_avatar_ex(ui, avatar_sz, &letter, avatar_path);
-                })
-                .response
-                .on_hover_text(identity.user_name);
+                if !user_name.trim().is_empty() {
+                    bubble.response.on_hover_text(user_name);
+                }
             });
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
-                    ui.add_space(avatar_sz + gap);
                     copy_message_button(ui, text);
                     if message_action_icon(
                         ui,
