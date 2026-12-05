@@ -74,7 +74,7 @@ async fn main() {
                 } => {
                     println!("connected {agent_name} {agent_version}");
                 }
-                AgentEvent::SessionCreated { session_id } => {
+                AgentEvent::SessionCreated { session_id, .. } => {
                     println!("session created {session_id}");
                 }
                 AgentEvent::Log { message } => {
