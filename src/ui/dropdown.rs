@@ -45,6 +45,7 @@ pub fn trigger(ui: &mut Ui, id: Id, label: impl Into<String>) -> Response {
 pub enum Placement {
     Vertical(egui::AboveOrBelow, Align),
     Right,
+    RightBottom { min_left: f32 },
 }
 
 pub(crate) fn floating_motion(ctx: &egui::Context, id: Id, open: bool) -> (f32, f32) {
@@ -113,7 +114,10 @@ pub fn show<T>(
     }
 
     let viewport = ctx.screen_rect().shrink(8.0);
-    let width = width.min(viewport.width());
+    let width = width.min(match placement {
+        Placement::RightBottom { min_left } => (viewport.right() - min_left).max(1.0),
+        _ => viewport.width(),
+    });
     let (pivot, position, height) = match placement {
         Placement::Vertical(side, align) => {
             let x = match align {
@@ -143,6 +147,13 @@ pub fn show<T>(
                 (viewport.bottom() - 150.0).max(viewport.top()),
             );
             (Align2::LEFT_TOP, pos2(x, y), viewport.bottom() - y)
+        }
+        Placement::RightBottom { min_left } => {
+            let x = (anchor.rect.right() + 8.0)
+                .max(min_left)
+                .min(viewport.right() - width);
+            let y = anchor.rect.bottom().min(viewport.bottom() - 4.0);
+            (Align2::LEFT_BOTTOM, pos2(x, y), y - viewport.top())
         }
     };
     let area = Area::new(id)

@@ -5,6 +5,8 @@ mod file_context;
 mod message_actions;
 mod permission;
 mod prompts;
+mod update_dialog;
+mod update_reminder;
 
 use crate::acp::parse::build_history_bootstrap;
 use crate::acp::{
@@ -552,16 +554,6 @@ impl GrokApp {
             self.config.update_dismissed_tag = tag;
             let _ = self.config.save();
         }
-    }
-
-    fn open_update_download(&mut self) {
-        let url = self
-            .update
-            .selected_release()
-            .and_then(|r| r.setup_url.clone().or_else(|| r.portable_url.clone()))
-            .or_else(|| self.update.selected_release().map(|r| r.html_url.clone()))
-            .unwrap_or_else(|| update::LATEST_URL.to_string());
-        update::open_url(&url);
     }
 
     fn reload_local_sessions(&mut self) {
@@ -3827,7 +3819,14 @@ impl GrokApp {
         let current_project = normalize_project_key(&self.config.cwd);
         // App isolation: sidebar activity only from our SessionStore (not CLI live file)
         let cur_sid = self.store.session_id_owned();
-        let footer_h = 57.0;
+        let reminder_opacity = self.update_reminder_opacity(ctx);
+        let reminder_gap = 4.0;
+        let footer_h = 57.0
+            + if reminder_opacity > 0.0 {
+                update_reminder::HEIGHT + reminder_gap + ui.spacing().item_spacing.y
+            } else {
+                0.0
+            };
         let list_h = (ui.available_height() - footer_h).max(80.0);
 
         // Projects section open state (tree-l1)
@@ -4041,7 +4040,12 @@ impl GrokApp {
         }
         self.focus_sessions = false;
 
-        // Footer — reserved band so theme toggle is never clipped by the OS edge
+        if reminder_opacity > 0.0 {
+            ui.add_space(reminder_gap);
+            self.ui_inline_update_reminder(ui, reminder_opacity);
+        }
+
+        // Footer — the connection row stays below the update reminder.
         ui.add_space(theme::SPACE_XS);
         hairline(ui);
         ui.add_space(theme::SPACE_SM);
@@ -4118,7 +4122,13 @@ impl GrokApp {
         }
     }
 
-    fn ui_tool_rail(&mut self, ui: &mut Ui, sidebar_visible: bool, compact: bool) {
+    fn ui_tool_rail(
+        &mut self,
+        ui: &mut Ui,
+        sidebar_visible: bool,
+        compact: bool,
+        inline_update: bool,
+    ) {
         const INSET: f32 = 11.0;
         let rail = ui.max_rect();
         theme::paint_sidebar_edge(ui.painter(), rail);
@@ -4167,7 +4177,7 @@ impl GrokApp {
 
         let mut footer = ui.available_rect_before_wrap();
         footer.max.y = (rail.bottom() - INSET).max(footer.top());
-        ui.scope_builder(
+        let trigger = ui.scope_builder(
             egui::UiBuilder::new()
                 .max_rect(footer)
                 .layout(Layout::bottom_up(Align::Center)),
@@ -4199,8 +4209,18 @@ impl GrokApp {
                     }
                 }
                 self.theme_button(ui);
+                if inline_update {
+                    None
+                } else {
+                    self.ui_update_rail_trigger(ui)
+                }
             },
-        );
+        ).inner;
+        if let Some(trigger) = trigger {
+            self.ui_update_rail_popover(ui, rail.right(), &trigger);
+        } else {
+            self.close_update_rail_popover(ui.ctx());
+        }
     }
 
     fn ui_rail_context(&self, ui: &mut Ui) -> egui::Response {
@@ -6252,433 +6272,6 @@ impl GrokApp {
         }
     }
 
-    /// Formal update modal: changelog + download / later.
-    /// "Later" closes the modal but keeps the bottom-left badge.
-    fn ui_update_modal(&mut self, ctx: &egui::Context) {
-        if !self.update.modal_open {
-            return;
-        }
-
-        let screen = ctx.screen_rect();
-        // Scrim
-        egui::Area::new(egui::Id::new("update_scrim"))
-            .order(egui::Order::Middle)
-            .fixed_pos(screen.min)
-            .interactable(true)
-            .sense(egui::Sense::click())
-            .show(ctx, |ui| {
-                ui.painter().rect_filled(screen, 0.0, theme::modal_scrim());
-                let resp = ui.allocate_rect(screen, egui::Sense::click());
-                if resp.clicked() {
-                    // Click outside = Later (keep badge)
-                    ui.ctx().memory_mut(|m| {
-                        m.data
-                            .insert_temp(egui::Id::new("update_scrim_clicked"), true);
-                    });
-                }
-            });
-
-        if ctx.memory(|m| {
-            m.data
-                .get_temp::<bool>(egui::Id::new("update_scrim_clicked"))
-                .unwrap_or(false)
-        }) {
-            ctx.memory_mut(|m| {
-                m.data.remove::<bool>(egui::Id::new("update_scrim_clicked"));
-            });
-            self.dismiss_update_modal();
-            return;
-        }
-
-        let s = crate::i18n::t();
-        let latest_tag = self
-            .update
-            .latest
-            .as_ref()
-            .map(|r| r.tag.clone())
-            .unwrap_or_default();
-        let current = self.update.current.clone();
-        let body = self
-            .update
-            .selected_release()
-            .map(|r| {
-                if r.body.trim().is_empty() {
-                    r.name.clone()
-                } else {
-                    r.body.clone()
-                }
-            })
-            .unwrap_or_default();
-        let release_name = self
-            .update
-            .selected_release()
-            .map(|r| {
-                if r.name.trim().is_empty() {
-                    r.tag.clone()
-                } else {
-                    r.name.clone()
-                }
-            })
-            .unwrap_or_else(|| latest_tag.clone());
-        let history: Vec<(String, String)> = self
-            .update
-            .history
-            .iter()
-            .map(|r| (r.tag.clone(), r.name.clone()))
-            .collect();
-        let selected = self
-            .update
-            .selected_tag
-            .clone()
-            .unwrap_or_else(|| latest_tag.clone());
-
-        let mut open = true;
-        let mut do_later = false;
-        let mut do_download = false;
-        let mut do_releases = false;
-        let mut pick_tag: Option<String> = None;
-
-        egui::Window::new(s.update_modal_title)
-            .id(egui::Id::new("win_update"))
-            .open(&mut open)
-            .order(egui::Order::Foreground)
-            .collapsible(false)
-            .resizable(true)
-            .default_size([520.0, 480.0])
-            .min_size([400.0, 320.0])
-            .max_size([720.0, screen.height() * 0.88])
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show_glass(
-                ctx,
-                Frame::NONE
-                    .fill(theme::modal_fill())
-                    .stroke(theme::modal_stroke())
-                    .inner_margin(Margin::symmetric(22, 18)),
-                |ui| {
-                    // Version strip
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
-                        Frame::NONE
-                            .fill(if theme::is_dark() {
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 10)
-                            } else {
-                                Color32::from_rgb(0xF0, 0xF0, 0xF3)
-                            })
-                            .corner_radius(theme::RADIUS_SM)
-                            .inner_margin(Margin::symmetric(10, 6))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(format!("{}  v{current}", s.update_current))
-                                        .size(12.5)
-                                        .color(theme::TEXT_2()),
-                                );
-                            });
-                        ui.label(RichText::new("→").size(14.0).color(theme::TEXT_3()));
-                        Frame::NONE
-                            .fill(Color32::from_rgba_unmultiplied(
-                                theme::ACCENT().r(),
-                                theme::ACCENT().g(),
-                                theme::ACCENT().b(),
-                                if theme::is_dark() { 36 } else { 28 },
-                            ))
-                            .corner_radius(theme::RADIUS_SM)
-                            .inner_margin(Margin::symmetric(10, 6))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(format!("{}  {latest_tag}", s.update_latest))
-                                        .size(12.5)
-                                        .strong()
-                                        .color(theme::ACCENT()),
-                                );
-                            });
-                    });
-
-                    ui.add_space(12.0);
-                    ui.label(
-                        RichText::new(&release_name)
-                            .size(15.0)
-                            .strong()
-                            .color(theme::TEXT()),
-                    );
-
-                    // History picker when multiple releases
-                    if history.len() > 1 {
-                        ui.add_space(6.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            for (tag, _name) in &history {
-                                let active = tag == &selected;
-                                let resp = ui.add(
-                                    egui::Button::new(RichText::new(tag).size(11.5).color(
-                                        if active {
-                                            theme::ON_ACCENT()
-                                        } else {
-                                            theme::TEXT_2()
-                                        },
-                                    ))
-                                    .fill(if active {
-                                        theme::ACCENT()
-                                    } else if theme::is_dark() {
-                                        Color32::from_rgba_unmultiplied(255, 255, 255, 10)
-                                    } else {
-                                        Color32::from_rgb(0xEE, 0xEE, 0xF2)
-                                    })
-                                    .stroke(Stroke::NONE)
-                                    .corner_radius(theme::RADIUS_PILL)
-                                    .min_size(egui::vec2(0.0, 24.0)),
-                                );
-                                if resp.clicked() {
-                                    pick_tag = Some(tag.clone());
-                                }
-                            }
-                        });
-                    }
-
-                    ui.add_space(10.0);
-                    ui.label(
-                        RichText::new(s.update_changelog)
-                            .size(12.0)
-                            .color(theme::TEXT_3()),
-                    );
-                    ui.add_space(4.0);
-
-                    let log_h = (ui.available_height() - 56.0).clamp(160.0, 360.0);
-                    Frame::NONE
-                        .fill(if theme::is_dark() {
-                            theme::SURFACE_2()
-                        } else {
-                            Color32::from_rgb(0xF7, 0xF7, 0xF9)
-                        })
-                        .stroke(Stroke::new(1.0, theme::DIVIDER()))
-                        .corner_radius(theme::RADIUS_SM)
-                        .inner_margin(Margin::symmetric(12, 10))
-                        .show(ui, |ui| {
-                            ScrollArea::vertical()
-                                .id_salt("update_changelog")
-                                .max_height(log_h)
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    ui.set_min_width(ui.available_width());
-                                    // Plain text changelog (markdown-ish from GitHub)
-                                    if body.trim().is_empty() {
-                                        ui.label(
-                                            RichText::new("—").size(13.0).color(theme::TEXT_3()),
-                                        );
-                                    } else {
-                                        for line in body.lines() {
-                                            let t = line.trim_end();
-                                            if t.starts_with("### ") {
-                                                ui.add_space(6.0);
-                                                ui.label(
-                                                    RichText::new(
-                                                        t.trim_start_matches("### ").trim(),
-                                                    )
-                                                    .size(13.5)
-                                                    .strong()
-                                                    .color(theme::TEXT()),
-                                                );
-                                            } else if t.starts_with("## ") {
-                                                ui.add_space(8.0);
-                                                ui.label(
-                                                    RichText::new(
-                                                        t.trim_start_matches("## ").trim(),
-                                                    )
-                                                    .size(14.5)
-                                                    .strong()
-                                                    .color(theme::TEXT()),
-                                                );
-                                            } else if t.starts_with("# ") {
-                                                ui.add_space(4.0);
-                                                ui.label(
-                                                    RichText::new(
-                                                        t.trim_start_matches("# ").trim(),
-                                                    )
-                                                    .size(15.0)
-                                                    .strong()
-                                                    .color(theme::TEXT()),
-                                                );
-                                            } else if t.starts_with("- ") || t.starts_with("* ") {
-                                                ui.label(
-                                                    RichText::new(format!("• {}", t[2..].trim()))
-                                                        .size(13.0)
-                                                        .color(theme::TEXT_2()),
-                                                );
-                                            } else if t.is_empty() {
-                                                ui.add_space(4.0);
-                                            } else {
-                                                ui.label(
-                                                    RichText::new(t)
-                                                        .size(13.0)
-                                                        .color(theme::TEXT_2()),
-                                                );
-                                            }
-                                        }
-                                    }
-                                });
-                        });
-
-                    ui.add_space(14.0);
-                    ui.horizontal(|ui| {
-                        if ghost_button(ui, s.update_open_releases).clicked() {
-                            do_releases = true;
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if primary_button(ui, s.update_download, true).clicked() {
-                                do_download = true;
-                            }
-                            if ghost_button(ui, s.update_later).clicked() {
-                                do_later = true;
-                            }
-                        });
-                    });
-                },
-            );
-
-        if !open || do_later {
-            self.dismiss_update_modal();
-        }
-        if let Some(tag) = pick_tag {
-            self.update.selected_tag = Some(tag);
-        }
-        if do_download {
-            self.open_update_download();
-        }
-        if do_releases {
-            update::open_url(update::RELEASES_URL);
-        }
-    }
-
-    /// Bottom-left corner reminder while an update is available (survives "Later").
-    fn ui_update_badge(&mut self, ctx: &egui::Context) {
-        if !self.update.show_corner_badge() || self.update.modal_open {
-            return;
-        }
-        let s = crate::i18n::t();
-        let tag = self
-            .update
-            .latest
-            .as_ref()
-            .map(|r| r.tag.as_str())
-            .unwrap_or("");
-        let label = format!("{}  {tag}", s.update_badge);
-
-        let mut open_modal = false;
-        let mut download = false;
-
-        // Offset from OS edge / taskbar
-        let x_off = 12.0;
-        let y_off = -14.0;
-
-        egui::Area::new(egui::Id::new("update_corner_badge"))
-            .order(egui::Order::Foreground)
-            .anchor(egui::Align2::LEFT_BOTTOM, [x_off, y_off])
-            .interactable(true)
-            .show(ctx, |ui| {
-                let fill = if theme::is_dark() {
-                    Color32::from_rgb(0x1A, 0x24, 0x36)
-                } else {
-                    Color32::from_rgb(0xEE, 0xF4, 0xFF)
-                };
-                let stroke = Stroke::new(
-                    1.0,
-                    Color32::from_rgba_unmultiplied(
-                        theme::ACCENT().r(),
-                        theme::ACCENT().g(),
-                        theme::ACCENT().b(),
-                        if theme::is_dark() { 140 } else { 100 },
-                    ),
-                );
-                let frame_resp = Frame::NONE
-                    .fill(fill)
-                    .stroke(stroke)
-                    .corner_radius(theme::RADIUS_PILL)
-                    .inner_margin(Margin::symmetric(12, 7))
-                    .shadow(if theme::is_dark() {
-                        egui::Shadow {
-                            offset: [0, 2],
-                            blur: 12,
-                            spread: 0,
-                            color: Color32::from_black_alpha(90),
-                        }
-                    } else {
-                        egui::Shadow {
-                            offset: [0, 2],
-                            blur: 10,
-                            spread: 0,
-                            color: Color32::from_black_alpha(28),
-                        }
-                    })
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            let (dot_rect, _) =
-                                ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                            ui.painter()
-                                .circle_filled(dot_rect.center(), 3.5, theme::ACCENT());
-                            ui.label(
-                                RichText::new(&label)
-                                    .size(12.5)
-                                    .strong()
-                                    .color(theme::TEXT()),
-                            );
-                            let view = ui.add(
-                                egui::Button::new(
-                                    RichText::new(s.update_view)
-                                        .size(11.5)
-                                        .color(theme::ON_ACCENT()),
-                                )
-                                .fill(theme::ACCENT())
-                                .stroke(Stroke::NONE)
-                                .corner_radius(theme::RADIUS_PILL)
-                                .min_size(egui::vec2(44.0, 22.0)),
-                            );
-                            if view.clicked() {
-                                open_modal = true;
-                            }
-                            let dl = ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(s.update_download)
-                                            .size(11.0)
-                                            .color(theme::ACCENT()),
-                                    )
-                                    .fill(Color32::TRANSPARENT)
-                                    .stroke(Stroke::NONE)
-                                    .min_size(egui::vec2(0.0, 22.0)),
-                                )
-                                .on_hover_text(s.update_download);
-                            if dl.clicked() {
-                                download = true;
-                            }
-                        });
-                    })
-                    .response
-                    .on_hover_text(format!(
-                        "{}\n{} → {}",
-                        s.update_available,
-                        format!("v{}", env!("CARGO_PKG_VERSION")),
-                        tag
-                    ));
-
-                if frame_resp.hovered() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
-                if frame_resp.clicked() && !open_modal && !download {
-                    open_modal = true;
-                }
-            });
-
-        if open_modal {
-            self.update.modal_open = true;
-            if let Some(t) = self.update.latest.as_ref().map(|r| r.tag.clone()) {
-                self.update.selected_tag = Some(t);
-            }
-        }
-        if download {
-            self.open_update_download();
-        }
-    }
-
     fn ui_announcement_banner(&mut self, ui: &mut Ui) {
         let visible: Vec<_> = self
             .announcements
@@ -7046,6 +6639,12 @@ impl eframe::App for GrokApp {
         self.poll_image_generation(ctx);
         self.poll_readiness(ctx);
         self.poll_update_check(ctx);
+        if let Some(download) = &mut self.update.download {
+            download.poll();
+            if download.is_running() && self.update.modal_open {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+        }
 
         // Live session list rescan while streaming (titles update on disk)
         if self.store.busy() {
@@ -7092,15 +6691,6 @@ impl eframe::App for GrokApp {
         } else {
             self.sidebar_open
         };
-        egui::SidePanel::left("workspace_tool_rail")
-            .exact_width(TOOL_RAIL_WIDTH)
-            .resizable(false)
-            .show_separator_line(false)
-            .frame(Frame::NONE)
-            .show(ctx, |ui| {
-                ui.vertical_centered(|ui| self.ui_tool_rail(ui, sidebar_visible, compact));
-            });
-
         let workspace = self.workspace;
         let utility_page = workspace != Workspace::Chat;
         let drawer_sidebar = compact && !utility_page;
@@ -7143,6 +6733,22 @@ impl eframe::App for GrokApp {
                 (false, _) => (full_sidebar_width * sidebar_blend).round(),
             }
         };
+
+        let inline_update = !utility_page && if drawer_sidebar {
+            self.compact_sidebar_open || sidebar_blend > 0.0
+        } else {
+            self.sidebar_open || sidebar_width > 0.0
+        };
+        egui::SidePanel::left("workspace_tool_rail")
+            .exact_width(TOOL_RAIL_WIDTH)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(Frame::NONE)
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    self.ui_tool_rail(ui, sidebar_visible, compact, inline_update)
+                });
+            });
 
         if sidebar_width > 0.0 {
             egui::SidePanel::left("workspace_sidebar")
@@ -7320,7 +6926,6 @@ impl eframe::App for GrokApp {
             self.ui_user_question_modal(ctx);
         }
         self.ui_update_modal(ctx);
-        self.ui_update_badge(ctx);
         self.ui_archive_panel(ctx);
         self.ui_import_panel(ctx);
         self.ui_image_generation(ctx);

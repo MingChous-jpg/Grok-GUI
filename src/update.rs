@@ -3,6 +3,8 @@
 //! Network runs off the UI thread; results arrive through a channel.
 
 use anyhow::{anyhow, Context, Result};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -23,11 +25,48 @@ pub struct ReleaseInfo {
     pub body: String,
     pub html_url: String,
     pub published_at: String,
-    /// Preferred Windows installer asset URL (Setup.exe).
-    pub setup_url: Option<String>,
-    /// Portable Windows .exe
-    pub portable_url: Option<String>,
-    pub setup_name: Option<String>,
+    pub asset: Option<DownloadAsset>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DownloadAsset {
+    pub(crate) name: String,
+    url: String,
+    api_id: Option<u64>,
+    size: u64,
+    sha256: Option<String>,
+}
+
+#[derive(Debug)]
+pub enum DownloadStatus {
+    Running { bytes: u64, total: u64 },
+    Complete(PathBuf),
+    Failed(String),
+}
+
+#[derive(Debug)]
+pub struct UpdateDownload {
+    pub name: String,
+    pub status: DownloadStatus,
+    events: Receiver<DownloadStatus>,
+}
+
+impl UpdateDownload {
+    pub fn is_running(&self) -> bool {
+        matches!(self.status, DownloadStatus::Running { .. })
+    }
+
+    pub fn poll(&mut self) {
+        while self.is_running() {
+            match self.events.try_recv() {
+                Ok(status) => self.status = status,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.status = DownloadStatus::Failed("Download worker stopped.".into());
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -57,6 +96,8 @@ pub struct UpdateUiState {
     pub auto_prompted: bool,
     /// User picked a history tag to show in the modal (default: latest).
     pub selected_tag: Option<String>,
+    pub download: Option<UpdateDownload>,
+    dismissed_reminder_tag: Option<String>,
 }
 
 impl UpdateUiState {
@@ -78,9 +119,28 @@ impl UpdateUiState {
             .or(self.latest.as_ref())
     }
 
-    /// Corner badge should show while an update exists (even after "Later").
-    pub fn show_corner_badge(&self) -> bool {
-        self.update_available && self.latest.is_some()
+    /// Dismissing the dialog keeps the reminder; dismissing the reminder only hides this tag.
+    pub fn reminder(&self) -> Option<&ReleaseInfo> {
+        self.latest.as_ref().filter(|release| {
+            self.update_available && self.dismissed_reminder_tag.as_ref() != Some(&release.tag)
+        })
+    }
+
+    pub fn dismiss_reminder(&mut self) {
+        self.dismissed_reminder_tag = self.latest.as_ref().map(|release| release.tag.clone());
+    }
+
+    pub fn start_download(&mut self) {
+        if self
+            .download
+            .as_ref()
+            .is_some_and(UpdateDownload::is_running)
+        {
+            return;
+        }
+        if let Some(asset) = self.selected_release().and_then(|r| r.asset.clone()) {
+            self.download = Some(spawn_download(asset));
+        }
     }
 
     pub fn apply_result(&mut self, res: UpdateCheckResult, dismissed_tag: &str) {
@@ -170,11 +230,7 @@ fn demo_update_result(current: &str) -> UpdateCheckResult {
         .into(),
         html_url: LATEST_URL.into(),
         published_at: "2026-07-25T00:00:00Z".into(),
-        setup_url: Some(format!(
-            "https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest"
-        )),
-        portable_url: None,
-        setup_name: Some("GrokDesktop-Setup-0.3.0-windows-x64.exe".into()),
+        asset: None,
     };
     let older = ReleaseInfo {
         tag: format!("v{current}"),
@@ -182,9 +238,7 @@ fn demo_update_result(current: &str) -> UpdateCheckResult {
         body: "Previous release (demo history).\n\n- Baseline build for update UI preview".into(),
         html_url: RELEASES_URL.into(),
         published_at: "2026-07-01T00:00:00Z".into(),
-        setup_url: None,
-        portable_url: None,
-        setup_name: None,
+        asset: None,
     };
     UpdateCheckResult::Ok {
         current: current.to_string(),
@@ -265,31 +319,12 @@ fn parse_release(v: &serde_json::Value) -> Result<ReleaseInfo> {
         .unwrap_or("")
         .to_string();
 
-    let mut setup_url = None;
-    let mut setup_name = None;
-    let mut portable_url = None;
-    if let Some(assets) = v.get("assets").and_then(|a| a.as_array()) {
-        for a in assets {
-            let n = a.get("name").and_then(|x| x.as_str()).unwrap_or("");
-            let url = a
-                .get("browser_download_url")
-                .and_then(|x| x.as_str())
-                .unwrap_or("");
-            if url.is_empty() {
-                continue;
-            }
-            let lower = n.to_ascii_lowercase();
-            if lower.contains("setup") && lower.ends_with(".exe") {
-                setup_url = Some(url.to_string());
-                setup_name = Some(n.to_string());
-            } else if lower.contains("windows")
-                && lower.ends_with(".exe")
-                && !lower.contains("setup")
-            {
-                portable_url = Some(url.to_string());
-            }
-        }
-    }
+    let asset = v
+        .get("assets")
+        .and_then(|assets| assets.as_array())
+        .and_then(|assets| {
+            select_asset(&tag, assets, std::env::consts::OS, std::env::consts::ARCH)
+        });
 
     Ok(ReleaseInfo {
         tag,
@@ -297,10 +332,227 @@ fn parse_release(v: &serde_json::Value) -> Result<ReleaseInfo> {
         body,
         html_url,
         published_at,
-        setup_url,
-        portable_url,
-        setup_name,
+        asset,
     })
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_release() -> ReleaseInfo {
+    let mut release = parse_release(&serde_json::json!({
+        "tag_name": "v9.0.0",
+        "name": "Fixture release",
+    }))
+    .unwrap();
+    release.asset = Some(DownloadAsset {
+        name: "GrokDesktop-Setup-9.0.0-windows-x64.exe".into(),
+        url: "https://example.invalid".into(),
+        api_id: None,
+        size: 16,
+        sha256: None,
+    });
+    release
+}
+
+fn select_asset(
+    tag: &str,
+    assets: &[serde_json::Value],
+    os: &str,
+    arch: &str,
+) -> Option<DownloadAsset> {
+    let version = tag.strip_prefix('v').unwrap_or(tag);
+    if version.is_empty()
+        || !version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
+    {
+        return None;
+    }
+    let names = match (os, arch) {
+        ("windows", "x86_64") => vec![
+            format!("GrokDesktop-Setup-{version}-windows-x64.exe"),
+            format!("GrokDesktop-{version}-windows-x64.exe"),
+        ],
+        ("macos", "aarch64" | "x86_64") => vec![format!("GrokDesktop-{version}-macos-{arch}")],
+        _ => return None,
+    };
+    names.into_iter().find_map(|name| {
+        let asset = assets
+            .iter()
+            .find(|a| a["name"].as_str() == Some(name.as_str()))?;
+        let size = asset["size"].as_u64().filter(|size| *size > 0)?;
+        let mut url = url::Url::parse(RELEASES_URL).ok()?;
+        url.path_segments_mut()
+            .ok()?
+            .extend(["download", tag, &name]);
+        let sha256 = match asset["digest"].as_str() {
+            Some(digest) => {
+                let hash = digest.strip_prefix("sha256:")?;
+                if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return None;
+                }
+                Some(hash.to_ascii_lowercase())
+            }
+            None => None,
+        };
+        Some(DownloadAsset {
+            name,
+            url: url.into(),
+            api_id: asset["id"].as_u64().filter(|id| *id > 0),
+            size,
+            sha256,
+        })
+    })
+}
+
+fn spawn_download(asset: DownloadAsset) -> UpdateDownload {
+    let (tx, events) = mpsc::channel();
+    let name = asset.name.clone();
+    let mut status = DownloadStatus::Running {
+        bytes: 0,
+        total: asset.size,
+    };
+    if let Err(error) = thread::Builder::new()
+        .name("update-download".into())
+        .spawn(move || {
+            let result = (|| {
+                let folder = dirs::download_dir()
+                    .or_else(|| dirs::home_dir().map(|home| home.join("Downloads")))
+                    .context("Cannot locate the Downloads folder")?;
+                let agent = ureq::AgentBuilder::new()
+                    .user_agent(USER_AGENT)
+                    .https_only(true)
+                    .try_proxy_from_env(true)
+                    .timeout_connect(Duration::from_secs(12))
+                    .timeout_read(Duration::from_secs(20))
+                    .build();
+                let mut last_report = Instant::now();
+                download_asset(&agent, &asset, &folder, |bytes| {
+                    if last_report.elapsed() >= Duration::from_millis(100) {
+                        let _ = tx.send(DownloadStatus::Running {
+                            bytes,
+                            total: asset.size,
+                        });
+                        last_report = Instant::now();
+                    }
+                })
+            })();
+            let _ = tx.send(match result {
+                Ok(path) => DownloadStatus::Complete(path),
+                Err(error) => DownloadStatus::Failed(format!("{error:#}")),
+            });
+        })
+    {
+        status = DownloadStatus::Failed(error.to_string());
+    }
+    UpdateDownload {
+        name,
+        status,
+        events,
+    }
+}
+
+fn download_asset(
+    agent: &ureq::Agent,
+    asset: &DownloadAsset,
+    folder: &Path,
+    mut progress: impl FnMut(u64),
+) -> Result<PathBuf> {
+    let open = |url| -> Result<ureq::Response> {
+        let response = agent
+            .get(url)
+            .set("Accept", "application/octet-stream")
+            .call()
+            .context("GitHub download failed")?;
+        anyhow::ensure!(response.status() == 200, "Unexpected download response");
+        anyhow::ensure!(
+            !response.header("Content-Type").is_some_and(|value| {
+                value.starts_with("text/html") || value.starts_with("application/json")
+            }),
+            "GitHub did not return the update file"
+        );
+        Ok(response)
+    };
+    let response = if let Some(id) = asset.api_id {
+        let api = format!(
+            "https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/assets/{id}"
+        );
+        open(&api).or_else(|api_error| {
+            open(&asset.url).with_context(|| format!("Release asset API: {api_error:#}"))
+        })?
+    } else {
+        open(&asset.url)?
+    };
+    std::fs::create_dir_all(folder).context("Cannot create the Downloads folder")?;
+    let mut temporary = tempfile::Builder::new()
+        .prefix(".grok-update-")
+        .suffix(".part")
+        .tempfile_in(folder)
+        .context("Cannot create the update file")?;
+    let mut reader = response.into_reader();
+    let mut sha = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buffer = [0; 64 * 1024];
+    let mut bytes = 0_u64;
+    loop {
+        let n = reader.read(&mut buffer).context("Download interrupted")?;
+        if n == 0 {
+            break;
+        }
+        bytes += n as u64;
+        anyhow::ensure!(
+            bytes <= asset.size,
+            "The download exceeds the published file size"
+        );
+        temporary
+            .write_all(&buffer[..n])
+            .context("Cannot write the update file")?;
+        sha.update(&buffer[..n]);
+        progress(bytes);
+    }
+    anyhow::ensure!(bytes == asset.size, "The downloaded file is incomplete");
+    if let Some(expected) = &asset.sha256 {
+        let actual = sha
+            .finish()
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        anyhow::ensure!(
+            &actual == expected,
+            "The update's SHA-256 checksum does not match"
+        );
+    }
+    // Keep any earlier download, and only make the installer visible under its final name
+    // once it has passed verification.
+    for index in 0..1000 {
+        let path = if index == 0 {
+            folder.join(&asset.name)
+        } else if let Some(stem) = asset.name.strip_suffix(".exe") {
+            folder.join(format!("{stem} ({index}).exe"))
+        } else {
+            folder.join(format!("{} ({index})", asset.name))
+        };
+        match temporary.persist_noclobber(&path) {
+            Ok(_) => return Ok(path),
+            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                temporary = error.file;
+            }
+            Err(error) => return Err(error.error).context("Cannot save the downloaded update"),
+        }
+    }
+    Err(anyhow!("Too many files with the same download name"))
+}
+
+pub fn open_download_folder(path: &Path) {
+    if let Some(folder) = path.parent() {
+        let opener = if cfg!(windows) {
+            "explorer.exe"
+        } else if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        let _ = crate::spawn_util::command(opener).arg(folder).spawn();
+    }
 }
 
 /// Compare semver-ish tags: `v1.2.3` / `1.2.3` / `1.2.3-beta` (pre-release < same numbers without pre).
@@ -364,5 +616,84 @@ mod tests {
         assert!(!is_newer("0.1.0", "0.1.0"));
         assert!(!is_newer("0.1.0", "v0.2.0"));
         assert!(is_newer("1.0.0", "0.9.9"));
+    }
+
+    #[test]
+    fn asset_selection_prefers_setup_and_matches_platform() {
+        let assets = serde_json::json!([
+            {"name":"GrokDesktop-9.0.0-windows-x64.exe","size":256},
+            {"name":"GrokDesktop-Setup-9.0.0-windows-x64.exe","size":128},
+            {"name":"GrokDesktop-9.0.0-macos-aarch64","size":512},
+            {"name":"GrokDesktop-Setup-9.0.0-windows-x64.exe.sha256","size":80}
+        ]);
+        let assets = assets.as_array().unwrap();
+        let setup = select_asset("v9.0.0", assets, "windows", "x86_64").unwrap();
+        assert_eq!(setup.size, 128);
+        assert_eq!(
+            setup.url,
+            format!("{RELEASES_URL}/download/v9.0.0/{}", setup.name)
+        );
+        assert_eq!(
+            select_asset("v9.0.0", assets, "macos", "aarch64")
+                .unwrap()
+                .size,
+            512
+        );
+        assert!(select_asset("v9.0.0", assets, "macos", "x86_64").is_none());
+    }
+
+    #[test]
+    fn download_stream_verified_or_removed_without_overwriting() {
+        use std::io::{BufRead, BufReader};
+        let body = b"fixture update bytes";
+        let checksum = ring::digest::digest(&ring::digest::SHA256, body);
+        let mut asset = fixture_release().asset.unwrap();
+        asset.size = body.len() as u64;
+        asset.sha256 = Some(
+            checksum
+                .as_ref()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let previous = dir.path().join(&asset.name);
+        std::fs::write(&previous, b"existing download").unwrap();
+        let agent = ureq::AgentBuilder::new()
+            .try_proxy_from_env(false)
+            .timeout(Duration::from_secs(3))
+            .build();
+
+        for (payload, valid) in [
+            (&body[..], true),
+            (b"fixture wrong bytes!", false),
+            (&body[..5], false),
+        ] {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            asset.url = format!("http://{}/asset", listener.local_addr().unwrap());
+            let server = thread::spawn(move || {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&conn);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                write!(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                conn.write_all(payload).unwrap();
+            });
+            let mut bytes = 0;
+            let result = download_asset(&agent, &asset, dir.path(), |count| bytes = count);
+            server.join().unwrap();
+            if valid {
+                let downloaded = result.unwrap();
+                assert_ne!(downloaded, previous);
+                assert_eq!(std::fs::read(downloaded).unwrap(), body);
+                assert_eq!(bytes, asset.size);
+            } else {
+                assert!(result.is_err());
+            }
+            assert_eq!(std::fs::read(&previous).unwrap(), b"existing download");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        }
     }
 }

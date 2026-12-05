@@ -2,6 +2,12 @@
 
 All notable changes to **Grok GUI** (`MingChous-jpg/Grok-GUI`) are documented here.
 
+## [0.3.6] — 2026-12-05
+
+- Move the update reminder above the Agent status in the expanded sidebar. When the sidebar is collapsed, open the reminder from its own toolbar icon. The Settings button stays visible, and the reminder can be dismissed.
+- Keep the update dialog title and action buttons visible in small windows. The release notes and version history scroll independently.
+- Download updates directly to the Downloads folder, with progress, integrity checks, and retry. The app does not launch the downloaded installer.
+
 ## [0.3.5] — 2026-12-05
 
 - Keep tool permission dialogs within the window. Long commands and additional choices scroll independently, while the primary actions stay visible.

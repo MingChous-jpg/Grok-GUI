@@ -1852,7 +1852,7 @@ dependencies = [
 
 [[package]]
 name = "grok_app"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1870,9 +1870,11 @@ dependencies = [
  "raw-window-handle",
  "resvg",
  "rfd",
+ "ring",
  "serde",
  "serde_json",
  "sys-locale",
+ "tempfile",
  "tokio",
  "toml 0.8.23",
  "toml_edit 0.22.27",
