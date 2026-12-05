@@ -2,6 +2,12 @@
 
 All notable changes to **Grok GUI** (`MingChous-jpg/Grok-GUI`) are documented here.
 
+## [0.3.5] — 2026-12-05
+
+- Keep tool permission dialogs within the window. Long commands and additional choices scroll independently, while the primary actions stay visible.
+- Add optional per-chat system prompt templates under Settings → Labs. Choose a preset or a saved template from the new chat’s `+` menu.
+- Import `.md` and `.txt` files into the custom prompt editor for review before saving.
+
 ## [0.3.4] — 2026-12-04
 
 - Align the model name and provider badge in the composer.

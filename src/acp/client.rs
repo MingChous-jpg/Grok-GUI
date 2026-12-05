@@ -52,6 +52,15 @@ struct ClientInner {
     loading_history: AtomicBool,
 }
 
+fn new_session_params(cwd: &str, mode: AgentMode, rules: Option<&str>) -> Value {
+    let mut meta = mode.session_permission_meta();
+    if let Some(rules) = rules {
+        // Grok appends these rules to the native system prompt for this session.
+        meta["rules"] = json!(rules);
+    }
+    json!({ "cwd": cwd, "mcpServers": [], "_meta": meta })
+}
+
 impl AcpClient {
     /// Spawn `grok agent … stdio` and run the I/O loop.
     pub async fn start(
@@ -298,16 +307,12 @@ impl AcpClient {
 
     pub async fn new_session(&self, cwd: &str) -> Result<String> {
         let _session_guard = self.inner.session_gate.lock().await;
-        self.new_session_unlocked(cwd).await
+        self.new_session_unlocked(cwd, None).await
     }
 
-    async fn new_session_unlocked(&self, cwd: &str) -> Result<String> {
+    async fn new_session_unlocked(&self, cwd: &str, rules: Option<&str>) -> Result<String> {
         let mode = *self.inner.preferred_mode.lock();
-        let params = json!({
-            "cwd": cwd,
-            "mcpServers": [],
-            "_meta": mode.session_permission_meta(),
-        });
+        let params = new_session_params(cwd, mode, rules);
         let result = self.request("session/new", params).await?;
         let session_id = result
             .get("sessionId")
@@ -321,6 +326,7 @@ impl AcpClient {
         }
         let _ = self.inner.event_tx.send(AgentEvent::SessionCreated {
             session_id: session_id.clone(),
+            rules: rules.map(str::to_owned),
         });
         self.apply_bound_mode(&session_id, mode).await?;
         Ok(session_id)
@@ -448,7 +454,7 @@ impl AcpClient {
         history_bootstrap: Option<String>,
         target_session_id: Option<String>,
     ) -> Result<String> {
-        Ok(self.prompt_with_usage(blocks, cwd, history_bootstrap, target_session_id).await?.stop)
+        Ok(self.prompt_with_usage(blocks, cwd, history_bootstrap, target_session_id, None).await?.stop)
     }
 
     pub(crate) async fn prompt_with_usage(
@@ -457,6 +463,7 @@ impl AcpClient {
         cwd: &str,
         history_bootstrap: Option<String>,
         target_session_id: Option<String>,
+        session_rules: Option<&str>,
     ) -> Result<PromptResult> {
         if blocks.is_empty() {
             return Err(anyhow!("empty prompt"));
@@ -498,7 +505,7 @@ impl AcpClient {
                     self.update_bound_mode(&expected, cwd, mode).await?;
                     expected
                 }
-                None => self.new_session_unlocked(cwd).await?,
+                None => self.new_session_unlocked(cwd, session_rules).await?,
             };
             if self.inner.cancel_requested.load(Ordering::SeqCst) {
                 return Err(anyhow!("prompt cancelled before send"));
@@ -1385,8 +1392,19 @@ fn should_forward_session_update(params: &Value, current_session_id: Option<&str
 
 #[cfg(test)]
 mod tests {
-    use super::should_forward_session_update;
+    use super::{new_session_params, should_forward_session_update, AgentMode};
     use serde_json::json;
+
+    #[test]
+    fn new_session_passes_rules_alongside_the_permission_metadata() {
+        let mode = AgentMode::Normal;
+        let without_rules = new_session_params(".", mode, None);
+        assert_eq!(without_rules["_meta"], mode.session_permission_meta());
+        let with_rules = new_session_params(".", mode, Some("Act as a copy editor."));
+        let mut meta = mode.session_permission_meta();
+        meta["rules"] = json!("Act as a copy editor.");
+        assert_eq!(with_rules["_meta"], meta);
+    }
 
     #[test]
     fn drops_updates_from_a_different_bound_session() {

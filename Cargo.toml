@@ -1,6 +1,6 @@
 [package]
 name = "grok_app"
-version = "0.3.4"
+version = "0.3.5"
 edition = "2021"
 build = "build.rs"
 description = "Grok GUI — unofficial native GUI over the official Grok Build CLI (ACP)"

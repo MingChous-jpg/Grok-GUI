@@ -45,6 +45,8 @@ pub struct AppSessionRecord {
     /// Absolute path to the session directory (under ~/.grok/sessions when known).
     #[serde(default)]
     pub session_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_rules: Option<String>,
 }
 
 impl Default for AppSessionRecord {
@@ -63,6 +65,7 @@ impl Default for AppSessionRecord {
             num_messages: 0,
             origin: SessionOrigin::App,
             session_path: None,
+            session_rules: None,
         }
     }
 }
@@ -204,6 +207,7 @@ impl AppSessionRecord {
             num_messages: s.num_messages,
             origin,
             session_path: Some(s.path.display().to_string()),
+            session_rules: None,
         }
     }
 }
@@ -369,6 +373,9 @@ pub fn upsert_record(mut rec: AppSessionRecord, force_active: bool) -> Result<()
         if rec.session_path.is_none() {
             rec.session_path = existing.session_path.clone();
         }
+        if rec.session_rules.is_none() {
+            rec.session_rules = existing.session_rules.take();
+        }
         if rec.num_messages < existing.num_messages {
             rec.num_messages = existing.num_messages;
         }
@@ -449,6 +456,7 @@ pub fn touch_session(
                 num_messages: if bump_messages { 1 } else { 0 },
                 origin: SessionOrigin::App,
                 session_path: path,
+                session_rules: None,
             },
             true,
         )?;
@@ -464,6 +472,20 @@ pub fn rename_in_index(id: &str, new_title: &str) -> Result<()> {
     let mut file = load_file();
     let r = file.record_mut(id)?;
     r.rename(title);
+    save_file(&file)
+}
+
+pub(crate) fn session_rules(id: &str) -> Option<String> {
+    load_file()
+        .sessions
+        .into_iter()
+        .find(|record| record.id == id)?
+        .session_rules
+}
+
+pub(crate) fn save_session_rules(id: &str, rules: String) -> Result<()> {
+    let mut file = load_file();
+    file.record_mut(id)?.session_rules = Some(rules);
     save_file(&file)
 }
 
@@ -631,11 +653,13 @@ mod tests {
             num_messages: 3,
             origin: SessionOrigin::App,
             session_path: None,
+            session_rules: Some("Review for regressions.".into()),
         };
         let json = serde_json::to_string(&rec).unwrap();
         let back: AppSessionRecord = serde_json::from_str(&json).unwrap();
         assert_eq!(back.id, "abc");
         assert_eq!(back.origin, SessionOrigin::App);
         assert!(!back.archived);
+        assert_eq!(back.session_rules, rec.session_rules);
     }
 }

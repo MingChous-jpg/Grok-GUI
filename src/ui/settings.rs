@@ -1,7 +1,7 @@
 //! Settings — redesigned workbench panel (left nav + clean form sections).
 
 use crate::config::{
-    resolve_grok_binary, Accent, AgentMode, AppConfig, MODELS,
+    resolve_grok_binary, Accent, AgentMode, AppConfig, PromptLibrary, PromptTemplate, MODELS,
 };
 use crate::local::install::{probe_status, probe_status_fast, CliInstallStatus, INSTALL_URL};
 use crate::local::skills::{self, SkillEntry};
@@ -14,6 +14,7 @@ use eframe::egui;
 use egui::{
     Align, Color32, Frame, Layout, Margin, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2,
 };
+use std::{fs::File, io::Read, path::Path};
 
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
 pub enum SettingsTab {
@@ -22,6 +23,7 @@ pub enum SettingsTab {
     Providers,
     Cli,
     Skills,
+    Labs,
     Advanced,
     About,
 }
@@ -35,6 +37,7 @@ impl SettingsTab {
             Self::Providers => super::desktop::tr("API configuration", "API 配置"),
             Self::Cli => s.tab_cli,
             Self::Skills => s.tab_skills,
+            Self::Labs => super::desktop::tr("Labs", "实验室功能"),
             Self::Advanced => s.tab_advanced,
             Self::About => s.tab_about,
         }
@@ -48,6 +51,7 @@ impl SettingsTab {
             Self::Providers => super::desktop::tr("Endpoints, models and pricing", "端点、模型与计费"),
             Self::Cli => s.tab_cli_desc,
             Self::Skills => s.tab_skills_desc,
+            Self::Labs => super::desktop::tr("Optional features and saved prompts", "试用可选功能，管理会话提示词"),
             Self::Advanced => s.tab_advanced_desc,
             Self::About => s.tab_about_desc,
         }
@@ -60,18 +64,20 @@ impl SettingsTab {
             Self::Providers => IconKind::Sliders,
             Self::Cli => IconKind::Terminal,
             Self::Skills => IconKind::Puzzle,
+            Self::Labs => IconKind::Wrench,
             Self::Advanced => IconKind::Sliders,
             Self::About => IconKind::Info,
         }
     }
 
-    pub fn all() -> [Self; 7] {
+    pub fn all() -> [Self; 8] {
         [
             Self::Appearance,
             Self::Agent,
             Self::Providers,
             Self::Cli,
             Self::Skills,
+            Self::Labs,
             Self::Advanced,
             Self::About,
         ]
@@ -119,6 +125,9 @@ pub struct SettingsState {
     pub skills_source_filter: String,
     pub skills_loaded: bool,
     pub skills_error: Option<String>,
+    prompt_editor: PromptTemplate,
+    editing_prompt: Option<usize>,
+    prompt_import_error: Option<String>,
 }
 
 impl SettingsState {
@@ -159,6 +168,9 @@ impl SettingsState {
             skills_source_filter: "all".into(),
             skills_loaded: false,
             skills_error: None,
+            prompt_editor: PromptTemplate::default(),
+            editing_prompt: None,
+            prompt_import_error: None,
         };
         if s.model.is_empty() && !s.cli_toml.default_model.is_empty() {
             s.model = s.cli_toml.default_model.clone();
@@ -198,6 +210,12 @@ impl SettingsState {
         self.dirty_toml = false;
     }
 
+    pub fn reset_prompt_editor(&mut self) {
+        self.prompt_editor = PromptTemplate::default();
+        self.editing_prompt = None;
+        self.prompt_import_error = None;
+    }
+
     /// Scan skills via `grok inspect --json` (or filesystem fallback).
     pub fn refresh_skills(&mut self) {
         self.skills = skills::list_skills(&self.grok_path, &self.cwd);
@@ -225,6 +243,13 @@ pub struct SettingsActions {
     pub open_update_modal: bool,
     /// Open the product sharing modal.
     pub open_share: bool,
+    pub prompt_change: Option<PromptChange>,
+}
+
+pub enum PromptChange {
+    Enable(bool),
+    Save(Option<usize>, PromptTemplate),
+    Remove(usize),
 }
 
 pub fn draw_settings_nav(ui: &mut Ui, state: &mut SettingsState, show_back: bool) -> bool {
@@ -282,6 +307,7 @@ pub fn draw_settings(
     state: &mut SettingsState,
     sessions: &[LocalSession],
     update: &UpdateUiState,
+    prompts: &PromptLibrary,
 ) -> SettingsActions {
     let mut actions = SettingsActions::default();
     let tab = state.tab;
@@ -345,6 +371,7 @@ pub fn draw_settings(
                             SettingsTab::Providers => {}
                             SettingsTab::Cli => tab_cli(ui, state, &mut actions),
                             SettingsTab::Skills => tab_skills(ui, state),
+                            SettingsTab::Labs => tab_labs(ui, state, prompts, &mut actions),
                             SettingsTab::Advanced => {
                                 tab_advanced(ui, state, sessions, &mut actions)
                             }
@@ -699,6 +726,190 @@ fn mono_path(ui: &mut Ui, path: &str) {
 }
 
 // ── tabs ─────────────────────────────────────────────────────────────────────
+
+fn tab_labs(
+    ui: &mut Ui,
+    state: &mut SettingsState,
+    prompts: &PromptLibrary,
+    actions: &mut SettingsActions,
+) {
+    use super::desktop::tr;
+
+    section(ui, tr("Experimental features", "实验功能"), "", |ui| {
+        let mut enabled = prompts.enabled;
+        if row_toggle(
+            ui,
+            tr("Enable Labs", "启用实验室功能"),
+            tr(
+                "Show Prompts in the + menu of new chats.",
+                "在新对话的「＋」菜单中显示「提示词」。",
+            ),
+            &mut enabled,
+        ) {
+            actions.prompt_change = Some(PromptChange::Enable(enabled));
+        }
+    });
+
+    section(
+        ui,
+        tr("Custom prompts", "自定义提示词"),
+        tr(
+            "Set a role, reply style, or workflow. The prompt is added to the system instructions for the whole chat.",
+            "设定角色、回复风格或工作规则。选中的提示词会作为系统指令，在整段新对话中生效。",
+        ),
+        |ui| {
+            for (index, template) in prompts.custom.iter().enumerate() {
+                let selected = state.editing_prompt == Some(index);
+                if super::dropdown::row(
+                    ui, &template.name, Some(IconKind::Book), selected, false, true,
+                )
+                .on_hover_text(&template.name)
+                .clicked()
+                {
+                    state.prompt_editor = template.clone();
+                    state.editing_prompt = Some(index);
+                    state.prompt_import_error = None;
+                }
+            }
+            if !prompts.custom.is_empty() {
+                row_divider(ui);
+            }
+
+            if ghost_button(ui, tr("Import .md or .txt", "导入 .md 或 .txt")).clicked() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter(tr("Prompt files", "提示词文件"), &["md", "txt"])
+                    .pick_file()
+                {
+                    match load_prompt_file(&path) {
+                        Ok(template) => {
+                            state.reset_prompt_editor();
+                            state.prompt_editor = template;
+                        }
+                        Err(error) => state.prompt_import_error = Some(error),
+                    }
+                }
+            }
+            if let Some(error) = &state.prompt_import_error {
+                ui.label(
+                    RichText::new(format!("{} · {error}", tr("Import failed", "导入失败")))
+                        .color(theme::WARNING()),
+                );
+            }
+            ui.add_space(8.0);
+
+            field_label(ui, tr("Name", "名称"));
+            ui.add(
+                TextEdit::singleline(&mut state.prompt_editor.name)
+                    .desired_width(f32::INFINITY)
+                    .margin(Margin::symmetric(10, 7))
+                    .hint_text(tr("e.g. Code reviewer", "例如：代码审阅员")),
+            );
+            ui.add_space(8.0);
+            field_label(ui, tr("Prompt body", "正文"));
+            ScrollArea::vertical()
+                .id_salt("custom_prompt_body")
+                .max_height(170.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.add(
+                        TextEdit::multiline(&mut state.prompt_editor.body)
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(4)
+                            .margin(Margin::symmetric(10, 7))
+                            .hint_text(tr(
+                                "Describe how the agent should work…",
+                                "描述希望 Agent 如何工作…",
+                            )),
+                    );
+                });
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                let editor = &state.prompt_editor;
+                let valid = !editor.name.trim().is_empty() && !editor.body.trim().is_empty();
+                if primary_button(ui, tr("Save prompt", "保存提示词"), valid).clicked() {
+                    actions.prompt_change = Some(PromptChange::Save(
+                        state.editing_prompt,
+                        PromptTemplate {
+                            name: editor.name.trim().to_owned(),
+                            body: editor.body.clone(),
+                        },
+                    ));
+                }
+                if let Some(index) = state.editing_prompt {
+                    if ghost_button(ui, tr("New prompt", "新建提示词")).clicked() {
+                        state.reset_prompt_editor();
+                    }
+                    if ghost_button(ui, tr("Delete prompt", "删除提示词")).clicked() {
+                        actions.prompt_change = Some(PromptChange::Remove(index));
+                    }
+                }
+            });
+        },
+    );
+}
+
+fn load_prompt_file(path: &Path) -> Result<PromptTemplate, String> {
+    use super::desktop::tr;
+
+    const MAX_BYTES: u64 = 1024 * 1024;
+    let supported = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("md") || extension.eq_ignore_ascii_case("txt")
+        });
+    if !supported {
+        return Err(tr("Choose a .md or .txt file.", "请选择 .md 或 .txt 文件。").into());
+    }
+    let mut bytes = Vec::new();
+    File::open(path)
+        .and_then(|file| file.take(MAX_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(|error| error.to_string())?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(tr("The file exceeds 1 MiB.", "文件超过 1 MiB。").into());
+    }
+
+    let encoding_error = || {
+        tr(
+            "Save the file as UTF-8 or UTF-16 with a BOM.",
+            "请将文件保存为 UTF-8，或带 BOM 的 UTF-16。",
+        )
+        .to_owned()
+    };
+    let body = match bytes.as_slice() {
+        [bom_a, bom_b, rest @ ..] if matches!((*bom_a, *bom_b), (0xff, 0xfe) | (0xfe, 0xff)) => {
+            let words = rest.chunks_exact(2);
+            if !words.remainder().is_empty() {
+                return Err(encoding_error());
+            }
+            let decode = if *bom_a == 0xff {
+                u16::from_le_bytes
+            } else {
+                u16::from_be_bytes
+            };
+            let words: Vec<_> = words.map(|pair| decode([pair[0], pair[1]])).collect();
+            String::from_utf16(&words).map_err(|_| encoding_error())?
+        }
+        _ => {
+            let text = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
+            std::str::from_utf8(text)
+                .map_err(|_| encoding_error())?
+                .to_owned()
+        }
+    };
+    if body.contains('\0') {
+        return Err(encoding_error());
+    }
+    if body.trim().is_empty() {
+        return Err(tr("The file has no prompt text.", "文件中没有提示词正文。").into());
+    }
+    let name = path
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    Ok(PromptTemplate { name, body })
+}
 
 fn tab_appearance(ui: &mut Ui, state: &mut SettingsState, actions: &mut SettingsActions) {
     let s = crate::i18n::t();

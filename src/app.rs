@@ -3,6 +3,8 @@ mod desktop;
 mod usage_workspace;
 mod file_context;
 mod message_actions;
+mod permission;
+mod prompts;
 
 use crate::acp::parse::build_history_bootstrap;
 use crate::acp::{
@@ -13,7 +15,7 @@ use crate::attachments::{self, PendingImage};
 use crate::config::{
     auth_credentials_changed, auth_file_stamp, effort_label, has_cli_login_credentials,
     is_authentication_required_error, is_cli_authenticated, resolve_grok_binary,
-    AgentMode, AppConfig, AuthFileStamp, MODELS,
+    AgentMode, AppConfig, AuthFileStamp, PromptTemplate, MODELS,
 };
 use crate::desktop_notify;
 use crate::desktop_tray::{AppTray, TrayAction};
@@ -32,7 +34,9 @@ use crate::stream::SmoothStream;
 use crate::ui::glass::{self, GlassFrame, GlassWindow};
 use crate::ui::icons::{self, IconKind};
 use crate::ui::logs::{LogLevel, RuntimeLogs};
-use crate::ui::settings::{draw_settings, draw_settings_nav, SettingsState, SettingsTab};
+use crate::ui::settings::{
+    draw_settings, draw_settings_nav, PromptChange, SettingsState, SettingsTab,
+};
 use crate::ui::slash::{self, SlashAction, SlashEntry};
 use crate::ui::theme;
 use crate::ui::widgets::{
@@ -48,6 +52,7 @@ use egui::{
 };
 use egui_commonmark::CommonMarkCache;
 use parking_lot::Mutex;
+use prompts::AddAction;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -233,6 +238,7 @@ pub struct GrokApp {
 
     /// New-chat dialog: bind working directory (default = config.cwd).
     new_chat_draft: Option<NewChatDraft>,
+    draft_prompt: Option<PromptTemplate>,
     /// Background repaint pump cancel (stream keep-alive).
     stream_pump: Option<tokio::sync::oneshot::Sender<()>>,
     /// After failed session/load: inject history on next prompt.
@@ -464,6 +470,7 @@ impl GrokApp {
             pending_connect: false,
             frame_count: 0,
             new_chat_draft: None,
+            draft_prompt: None,
             stream_pump: None,
             needs_history_bootstrap: false,
             suppress_stream_updates: false,
@@ -984,8 +991,40 @@ impl GrokApp {
         self.provider_editor.close();
         let ctx = ui.ctx().clone();
         let ctx = &ctx;
-        let actions = draw_settings(ui, &mut self.settings, &self.local_sessions, &self.update);
+        let actions = draw_settings(
+            ui,
+            &mut self.settings,
+            &self.local_sessions,
+            &self.update,
+            &self.config.prompts,
+        );
 
+        if let Some(change) = actions.prompt_change {
+            let previous = self.config.prompts.clone();
+            let reset_editor = !matches!(&change, PromptChange::Enable(_));
+            match change {
+                PromptChange::Enable(enabled) => self.config.prompts.enabled = enabled,
+                PromptChange::Save(Some(index), template) => {
+                    self.config.prompts.custom[index] = template;
+                }
+                PromptChange::Save(None, template) => self.config.prompts.custom.push(template),
+                PromptChange::Remove(index) => {
+                    self.config.prompts.custom.remove(index);
+                }
+            }
+            match self.config.save() {
+                Ok(()) => {
+                    if reset_editor {
+                        self.settings.reset_prompt_editor();
+                    }
+                    self.settings.message = Some(crate::i18n::t().settings_saved.into());
+                }
+                Err(error) => {
+                    self.config.prompts = previous;
+                    self.error_banner = Some(crate::i18n::save_failed(&error));
+                }
+            }
+        }
         if actions.start_install {
             self.start_cli_install();
         }
@@ -1698,9 +1737,22 @@ impl GrokApp {
                 return;
             }
         }
+        let new_chat = self.new_chat_draft.is_some();
         let Some(cwd) = self.commit_new_chat_draft() else {
             self.pending_images = images;
             return;
+        };
+        let session_rules = if new_chat {
+            self.draft_prompt
+                .take()
+                .filter(|_| self.config.prompts.enabled)
+                .map(|template| template.body)
+        } else if target_session_id.is_none() {
+            self.store
+                .session_id()
+                .and_then(crate::local::app_index::session_rules)
+        } else {
+            None
         };
         let chat_images: Vec<ChatImage> = images.iter().map(|i| i.to_chat_image()).collect();
         let blocks = attachments::build_prompt_blocks(&text, &images);
@@ -1767,6 +1819,7 @@ impl GrokApp {
             file_context_for_agent,
             bootstrap,
             target_session_id,
+            session_rules,
             turn_gen,
         );
     }
@@ -1780,6 +1833,7 @@ impl GrokApp {
         file_context_for_agent: Vec<crate::file_context::FileContext>,
         bootstrap: Option<String>,
         target_session_id: Option<String>,
+        session_rules: Option<String>,
         turn_gen: u64,
     ) {
         let event_tx = self.event_tx.clone();
@@ -1799,7 +1853,15 @@ impl GrokApp {
             }
             use crate::usage::{Outcome, Request};
             let started = std::time::Instant::now();
-            let outcome = client.prompt_with_usage(blocks, &cwd, bootstrap, target_session_id).await;
+            let outcome = client
+                .prompt_with_usage(
+                    blocks,
+                    &cwd,
+                    bootstrap,
+                    target_session_id,
+                    session_rules.as_deref(),
+                )
+                .await;
             let info = outcome.as_ref().ok();
             let tokens = info.and_then(|r| r.usage);
             let model = info.and_then(|r| r.model.clone()).unwrap_or(model);
@@ -2485,7 +2547,7 @@ impl GrokApp {
                         self.context_note = note;
                     }
                 }
-                AgentEvent::SessionCreated { session_id } => {
+                AgentEvent::SessionCreated { session_id, rules } => {
                     let provider = self.providers.current().map(|p| p.id.clone());
                     if self.store.busy()
                         && self.saved_agent.is_some()
@@ -2500,6 +2562,11 @@ impl GrokApp {
                         if provider.is_some() {
                             self.saved_agent = Some(message_actions::SavedAgent(Some(session_id.clone()), provider));
                             self.save_managed_transcript();
+                        }
+                    }
+                    if let (Some(id), Some(rules)) = (self.store.session_id(), rules) {
+                        if let Err(error) = crate::local::app_index::save_session_rules(id, rules) {
+                            self.logs.push(crate::i18n::save_failed(&error));
                         }
                     }
                     self.status = crate::i18n::session_label(&short_id(&session_id));
@@ -5581,6 +5648,10 @@ impl GrokApp {
                 }
                 ui.add_space(theme::SPACE_SM);
 
+                if draft_mode && self.config.prompts.enabled {
+                    self.ui_selected_prompt(ui);
+                }
+
                 if pending_count != 0 {
                     // Cap attachment strip so many thumbs don't grow the panel forever.
                     ScrollArea::vertical()
@@ -5794,42 +5865,16 @@ impl GrokApp {
                     ui.spacing_mut().item_spacing.x = if compact_toolbar { 4.0 } else { 8.0 };
                     ui.set_min_height(theme::BTN_H_LG);
 
-                    let add_response =
-                        widgets::icon_btn(ui, IconKind::Plus, crate::i18n::t().attach_tip);
-                    let add_popup_id = ui.make_persistent_id("composer_add_actions");
-                    use crate::ui::desktop::tr;
-                    match dropdown::show(
-                        ui,
-                        add_popup_id,
-                        &add_response,
-                        dropdown::Placement::Vertical(egui::AboveOrBelow::Above, Align::Min),
-                        210.0,
-                        |ui| {
-                            [
-                                (0, tr("Add files", "添加文件"), IconKind::Paperclip, true),
-                                (1, tr("Add images", "添加图片"), IconKind::Book, true),
-                                (
-                                    2,
-                                    crate::i18n::t().paste_image,
-                                    IconKind::Copy,
-                                    self.clipboard_image_ready,
-                                ),
-                                (3, crate::i18n::t().generate_image, IconKind::Compass, true),
-                            ]
-                            .into_iter()
-                            .filter(|entry| entry.3)
-                            .find_map(|(action, label, icon, _)| {
-                                dropdown::row(ui, label, Some(icon), false, false, true)
-                                    .clicked()
-                                    .then_some(action)
-                            })
-                        },
-                    ) {
-                        Some(0) => file_attach_requested = true,
-                        Some(1) => attach_requested = true,
-                        Some(2) => paste_requested = true,
-                        Some(3) => generate_requested = true,
-                        _ => {}
+                    match self.ui_add_actions(ui) {
+                        Some(AddAction::Files) => file_attach_requested = true,
+                        Some(AddAction::Images) => attach_requested = true,
+                        Some(AddAction::Paste) => paste_requested = true,
+                        Some(AddAction::Generate) => generate_requested = true,
+                        Some(AddAction::Prompt(template)) => {
+                            self.draft_prompt = Some(template);
+                            self.input_focus_request = true;
+                        }
+                        None => {}
                     }
 
                     if pending_count != 0 {
@@ -6632,51 +6677,6 @@ impl GrokApp {
         if download {
             self.open_update_download();
         }
-    }
-
-    fn ui_permission_modal(&mut self, ctx: &egui::Context) {
-        let Some(pending) = self.store.pending_permission() else {
-            return;
-        };
-        let title = pending.title.clone();
-        let tool_id = pending.tool_call_id.clone();
-        let options = pending.options.clone();
-
-        egui::Window::new(crate::i18n::t().tool_permission)
-            .id(egui::Id::new("win_tool_permission"))
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show_glass(ctx, GlassFrame::MENU.frame(false, 0.0), |ui| {
-                ui.set_min_width(360.0);
-                ui.label(RichText::new(&title).strong().size(15.0));
-                ui.label(
-                    RichText::new(format!("id: {tool_id}"))
-                        .size(11.0)
-                        .color(theme::TEXT_DIM()),
-                );
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    for opt in &options {
-                        let is_allow = opt.kind.contains("allow");
-                        if is_allow {
-                            if primary_button(ui, &opt.name, true).clicked() {
-                                self.respond_permission(opt.option_id.clone(), ctx);
-                            }
-                        } else if ghost_button(ui, &opt.name).clicked() {
-                            self.respond_permission(opt.option_id.clone(), ctx);
-                        }
-                    }
-                    if options.is_empty() {
-                        if primary_button(ui, crate::i18n::t().allow_once, true).clicked() {
-                            self.respond_permission("allow-once".into(), ctx);
-                        }
-                        if ghost_button(ui, crate::i18n::t().deny).clicked() {
-                            self.respond_permission("reject-once".into(), ctx);
-                        }
-                    }
-                });
-            });
     }
 
     fn ui_announcement_banner(&mut self, ui: &mut Ui) {

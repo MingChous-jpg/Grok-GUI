@@ -92,6 +92,19 @@ pub enum Accent {
     Teal,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptTemplate {
+    pub name: String,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PromptLibrary {
+    pub enabled: bool,
+    pub custom: Vec<PromptTemplate>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -117,6 +130,7 @@ pub struct AppConfig {
     pub accent: Accent,
     pub ambient_light: bool,
     pub reduce_motion: bool,
+    pub prompts: PromptLibrary,
     /// UI language: `en` | `zh` (English primary, Chinese secondary).
     pub ui_locale: String,
     /// UI locale source: `system` (default) or `manual`.
@@ -176,6 +190,7 @@ impl Default for AppConfig {
             accent: Accent::Blue,
             ambient_light: true,
             reduce_motion: false,
+            prompts: PromptLibrary::default(),
             ui_locale: "en".into(),
             ui_locale_mode: "system".into(),
             font_scale: 1.0,
@@ -503,6 +518,28 @@ mod tests {
         .unwrap();
         assert_eq!(config.ui_locale_mode, "system");
         assert_eq!(config.locale(), crate::i18n::system_locale());
+    }
+
+    #[test]
+    fn prompts_default_to_disabled_and_keep_saved_templates_when_toggled() {
+        let mut config = AppConfig::from_json_with_migration(r#"{"model":"grok-4.3"}"#);
+        assert!(!config.prompts.enabled);
+        assert!(config.prompts.custom.is_empty());
+
+        config.prompts.enabled = true;
+        config.prompts.custom.push(super::PromptTemplate {
+            name: "Editor".into(),
+            body: "Review the structure.\n  Keep intentional indentation.".into(),
+        });
+        let persisted = serde_json::to_string(&config).unwrap();
+        let mut decoded = AppConfig::from_json_with_migration(&persisted);
+        assert!(decoded.prompts.enabled);
+        assert_eq!(decoded.prompts.custom, config.prompts.custom);
+
+        decoded.prompts.enabled = false;
+        let decoded = AppConfig::from_json_with_migration(&serde_json::to_string(&decoded).unwrap());
+        assert!(!decoded.prompts.enabled);
+        assert_eq!(decoded.prompts.custom, config.prompts.custom);
     }
 
     #[test]

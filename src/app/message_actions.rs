@@ -158,6 +158,7 @@ impl GrokApp {
             .store
             .session_id_owned()
             .context(crate::i18n::session_binding_error())?;
+        let rules = crate::local::app_index::session_rules(&sid);
         let (past, original) = transcript::retry_prefix(&self.timeline, &edit.id)
             .context("Message is no longer available")?;
         let TimelineItem::UserMessage {
@@ -231,6 +232,7 @@ impl GrokApp {
             files,
             bootstrap,
             None,
+            rules,
             turn_gen,
         );
         Ok(())

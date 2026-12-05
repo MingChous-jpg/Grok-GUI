@@ -88,6 +88,7 @@ pub enum AgentEvent {
     },
     SessionCreated {
         session_id: String,
+        rules: Option<String>,
     },
     /// An existing session finished attaching to the current ACP process.
     /// Unlike `SessionCreated`, this must never replace the UI's selected id:

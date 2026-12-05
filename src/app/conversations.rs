@@ -135,11 +135,12 @@ pub(super) struct ComposerDraft {
     text: String,
     images: Vec<PendingImage>,
     files: Vec<crate::file_context::FileContext>,
+    prompt: Option<crate::config::PromptTemplate>,
 }
 
 impl ComposerDraft {
     fn is_empty(&self) -> bool {
-        self.text.is_empty() && self.images.is_empty() && self.files.is_empty()
+        self.text.is_empty() && self.images.is_empty() && self.files.is_empty() && self.prompt.is_none()
     }
 
     fn store(self, drafts: &mut HashMap<DraftKey, Self>, key: DraftKey) {
@@ -249,6 +250,7 @@ impl GrokApp {
             text: std::mem::take(&mut self.input),
             images: std::mem::take(&mut self.pending_images),
             files: std::mem::take(&mut self.pending_files),
+            prompt: self.draft_prompt.take(),
         }
         .store(&mut self.drafts, key);
         self.file_completion.dismiss();
@@ -262,6 +264,7 @@ impl GrokApp {
         self.input = draft.text;
         self.pending_images = draft.images;
         self.pending_files = draft.files;
+        self.draft_prompt = draft.prompt;
         self.input_focus_request = true;
     }
 
@@ -398,11 +401,12 @@ mod tests {
     }
 
     #[test]
-    fn drafts_keep_separate_text_images_and_file_chips() {
+    fn drafts_keep_separate_text_attachments_and_rules() {
         let mut drafts = HashMap::new();
         let a = DraftKey::Session("a".into());
         let b = DraftKey::Session("b".into());
         let new = DraftKey::Project("a".into());
+        let another_project = DraftKey::Project("b".into());
         let image =
             crate::attachments::from_bytes(include_bytes!("../../assets/icon.png"), "sample.png")
                 .unwrap();
@@ -415,13 +419,13 @@ mod tests {
         ComposerDraft {
             text: "alpha".into(),
             images: vec![image],
-            files: Vec::new(),
+            ..Default::default()
         }
         .store(&mut drafts, a.clone());
         ComposerDraft {
             text: "beta".into(),
-            images: Vec::new(),
             files: vec![file],
+            ..Default::default()
         }
         .store(&mut drafts, b.clone());
         ComposerDraft {
@@ -429,6 +433,14 @@ mod tests {
             ..Default::default()
         }
         .store(&mut drafts, new.clone());
+        ComposerDraft {
+            prompt: Some(PromptTemplate {
+                name: "Reviewer".into(),
+                body: "Review for regressions.".into(),
+            }),
+            ..Default::default()
+        }
+        .store(&mut drafts, another_project.clone());
         let alpha = drafts.remove(&a).unwrap();
         let beta = drafts.remove(&b).unwrap();
         assert_eq!(
@@ -439,7 +451,11 @@ mod tests {
             (beta.text.as_str(), beta.images.len(), beta.files.len()),
             ("beta", 0, 1)
         );
-        assert_eq!(drafts.remove(&new).unwrap().text, "unsent");
+        let unsent = drafts.remove(&new).unwrap();
+        assert_eq!(unsent.text, "unsent");
+        assert!(unsent.prompt.is_none());
+        let rules_only = drafts.remove(&another_project).unwrap();
+        assert_eq!(rules_only.prompt.unwrap().body, "Review for regressions.");
     }
 
     #[test]
