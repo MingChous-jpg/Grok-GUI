@@ -2,6 +2,11 @@
 
 All notable changes to **Grok GUI** (`MingChous-jpg/Grok-GUI`) are documented here.
 
+## [0.3.7] — 2026-12-06
+
+- Align highlighted inline code with the surrounding chat text in both themes and at different display scales.
+- Align plan cards with the reply column. Keep progress on the right and align wrapped task text with its first line.
+
 ## [0.3.6] — 2026-12-05
 
 - Move the update reminder above the Agent status in the expanded sidebar. When the sidebar is collapsed, open the reminder from its own toolbar icon. The Settings button stays visible, and the reminder can be dismissed.

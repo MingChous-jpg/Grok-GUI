@@ -20,6 +20,9 @@ use std::sync::Arc;
 /// Max timeline rows rendered by default (older ones collapsed).
 pub const DEFAULT_VISIBLE_ITEMS: usize = 80;
 
+const ASSISTANT_GAP: f32 = 10.0;
+const ASSISTANT_BODY_INDENT: f32 = theme::CHAT_AVATAR + ASSISTANT_GAP;
+
 pub use crate::session_store::TurnPhase;
 
 /// Compact status rail at top of the message column — always readable at a glance.
@@ -325,9 +328,8 @@ pub fn render_timeline(
                 continue;
             }
             ui.push_id(timeline_item_salt(item, idx), |ui| {
-                let indent = (theme::CHAT_AVATAR + 10.0).min(w * 0.15);
                 ui.horizontal_top(|ui| {
-                    ui.add_space(indent);
+                    ui.add_space(ASSISTANT_BODY_INDENT);
                     ui.vertical(|ui| {
                         let width = ui.available_width().max(100.0);
                         ui.set_width(width);
@@ -782,10 +784,10 @@ fn render_item(
             // Codex-style document stream: identity rail + flat prose. Assistant
             // messages must not become giant nested cards for long answers.
             ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.spacing_mut().item_spacing.x = ASSISTANT_GAP;
                 icons::grok_avatar(ui, theme::CHAT_AVATAR);
                 ui.vertical(|ui| {
-                    let body_max = (prose_w - theme::CHAT_AVATAR - 10.0).max(140.0);
+                    let body_max = (prose_w - ASSISTANT_BODY_INDENT).max(140.0);
                     ui.set_width(body_max);
                     ui.set_max_width(body_max);
 
@@ -877,54 +879,64 @@ fn render_item(
             let done = entries.iter().filter(|e| e.status == "completed").count();
             let total = entries.len().max(1);
             let any_run = entries.iter().any(|e| e.status == "in_progress");
-            Frame::NONE
-                .fill(if theme::is_dark() {
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 6)
-                } else {
-                    Color32::from_rgb(0xF5, 0xF5, 0xF7)
-                })
-                .stroke(Stroke::new(1.0, p.border))
-                .inner_margin(Margin::symmetric(12, 8))
-                .corner_radius(8)
-                .show(ui, |ui| {
-                    ui.set_max_width(col_w);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        if any_run {
-                            ui.add(egui::Spinner::new().size(11.0).color(p.warning));
-                        }
-                        ui.label(
-                            RichText::new(crate::i18n::t().plan)
-                                .size(12.0)
-                                .strong()
-                                .color(p.text_2),
-                        );
-                        ui.label(
-                            RichText::new(format!("{done}/{total}"))
-                                .size(11.0)
-                                .monospace()
-                                .color(p.text_3),
-                        );
-                    });
-                    ui.add_space(4.0);
-                    for e in entries {
-                        let (m, c) = match e.status.as_str() {
-                            "completed" => ("+", p.success),
-                            "in_progress" => (">", p.warning),
-                            _ => ("·", p.text_3),
-                        };
+            ui.horizontal_top(|ui| {
+                ui.add_space(ASSISTANT_BODY_INDENT);
+                let frame = Frame::NONE
+                    .fill(if theme::is_dark() {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 6)
+                    } else {
+                        Color32::from_rgb(0xF5, 0xF5, 0xF7)
+                    })
+                    .stroke(Stroke::new(1.0, p.border))
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .corner_radius(8);
+                let body_width =
+                    (col_w - ASSISTANT_BODY_INDENT - frame.total_margin().sum().x).max(1.0);
+                frame.show(ui, |ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(body_width);
+                        ui.set_max_width(body_width);
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            ui.label(RichText::new(m).size(12.0).monospace().color(c));
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&e.content).size(12.5).color(p.text),
-                                )
-                                .wrap(),
+                            if any_run {
+                                ui.add(egui::Spinner::new().size(11.0).color(p.warning));
+                            }
+                            ui.label(
+                                RichText::new(crate::i18n::t().plan)
+                                    .size(12.0)
+                                    .strong()
+                                    .color(p.text_2),
                             );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(format!("{done}/{total}"))
+                                        .size(12.0)
+                                        .color(p.text_3),
+                                );
+                            });
                         });
-                    }
+                        ui.add_space(4.0);
+                        for entry in entries {
+                            let (marker, color) = match entry.status.as_str() {
+                                "completed" => ("+", p.success),
+                                "in_progress" => (">", p.warning),
+                                _ => ("·", p.text_3),
+                            };
+                            ui.horizontal_top(|ui| {
+                                ui.add_sized(
+                                    [10.0, 0.0],
+                                    egui::Label::new(RichText::new(marker).size(12.5).color(color)),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&entry.content).size(12.5).color(p.text),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                        }
+                    });
                 });
+            });
         }
 
         TimelineItem::Status { text, .. } => {
@@ -951,18 +963,14 @@ fn render_assistant_markdown(ui: &mut Ui, md_cache: &mut CommonMarkCache, src: &
             .get(src)
     });
     if chunks.is_empty() {
-        CommonMarkViewer::new()
-            .max_image_width(Some(max_w as usize))
-            .show(ui, md_cache, src);
+        render_md_prose(ui, md_cache, src, max_w);
         return;
     }
     for (i, chunk) in chunks.iter().enumerate() {
         ui.push_id(("mdc", i), |ui| match chunk {
             MdChunk::Prose(s) => {
                 if !s.trim().is_empty() {
-                    CommonMarkViewer::new()
-                        .max_image_width(Some(max_w as usize))
-                        .show(ui, md_cache, s);
+                    render_md_prose(ui, md_cache, s, max_w);
                 }
             }
             MdChunk::Table { headers, rows } => {
@@ -984,6 +992,20 @@ fn render_assistant_markdown(ui: &mut Ui, md_cache: &mut CommonMarkCache, src: &
             }
         });
     }
+}
+
+fn render_md_prose(ui: &mut Ui, cache: &mut CommonMarkCache, source: &str, max_w: f32) {
+    ui.scope(|ui| {
+        // CommonMark lays out code spans as separate labels. Match the prose font
+        // metrics so a code span shares the baseline of the surrounding text.
+        let body_font = egui::TextStyle::Body.resolve(ui.style());
+        ui.style_mut()
+            .text_styles
+            .insert(egui::TextStyle::Monospace, body_font);
+        CommonMarkViewer::new()
+            .max_image_width(Some(max_w as usize))
+            .show(ui, cache, source);
+    });
 }
 
 #[derive(Default)]
